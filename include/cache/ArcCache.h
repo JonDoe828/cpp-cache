@@ -203,6 +203,11 @@ private:
   mutable std::mutex mutex_;
 
   std::unordered_map<Key, Value> values_;
+
+  // ARC replaces the former ArcLruPart/ArcLfuPart split with four lists:
+  // T1/B1 cover recent entries and their ghosts (the old LRU-side role), while
+  // T2/B2 cover repeatedly accessed entries and their ghosts (the old
+  // "LFU-side" role). T2 is still ordered by recency; it is not an LFU cache.
   KeyList t1_;
   KeyList t2_;
   KeyList b1_;
