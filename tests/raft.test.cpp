@@ -115,6 +115,63 @@ TEST_CASE("Raft replication builders tolerate concurrent leader step-down",
   REQUIRE_FALSE(node.makeInstallSnapshot(2));
 }
 
+TEST_CASE("Raft splits AppendEntries into bounded batches",
+          "[raft][replication]") {
+  RaftCore leader(1, {2, 3}, std::make_shared<MemoryRaftStorage>());
+  RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
+  elect(leader, follower, 2);
+
+  const std::size_t limit = RaftCore::kMaxAppendEntriesPerRequest;
+  for (std::uint64_t request = 1; request <= limit + 10; ++request)
+    REQUIRE(leader.append(command("v", request)));
+  const auto lastIndex = leader.lastLogIndex();
+
+  // Index 1 is the leader's no-op; the first probe is rejected and moves
+  // nextIndex back to the start of the log.
+  auto response = follower.handleAppendEntries(*leader.makeAppendEntries(2));
+  REQUIRE_FALSE(response.success);
+  leader.recordAppendEntriesResponse(2, response);
+
+  std::size_t batches = 0;
+  while (follower.lastLogIndex() < lastIndex) {
+    const auto request = leader.makeAppendEntries(2);
+    REQUIRE(request);
+    REQUIRE(!request->entries.empty());
+    REQUIRE(request->entries.size() <= limit);
+    response = follower.handleAppendEntries(*request);
+    REQUIRE(response.success);
+    leader.recordAppendEntriesResponse(2, response);
+    ++batches;
+  }
+  REQUIRE(batches == 2);
+  REQUIRE(leader.commitIndex() == lastIndex);
+}
+
+TEST_CASE("Raft AppendEntries batches respect the byte budget",
+          "[raft][replication]") {
+  RaftCore leader(1, {2, 3}, std::make_shared<MemoryRaftStorage>());
+  RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
+  elect(leader, follower, 2);
+
+  const std::string large(RaftCore::kMaxAppendBytesPerRequest, 'x');
+  REQUIRE(leader.append(command(large, 1)));
+  REQUIRE(leader.append(command(large, 2)));
+
+  auto response = follower.handleAppendEntries(*leader.makeAppendEntries(2));
+  REQUIRE_FALSE(response.success);
+  leader.recordAppendEntriesResponse(2, response);
+
+  // The no-op fits, then the oversized entry would exceed the budget.
+  auto request = leader.makeAppendEntries(2);
+  REQUIRE(request->entries.size() == 1);
+  leader.recordAppendEntriesResponse(2, follower.handleAppendEntries(*request));
+
+  // An entry larger than the whole budget is still sent on its own.
+  request = leader.makeAppendEntries(2);
+  REQUIRE(request->entries.size() == 1);
+  REQUIRE(request->entries.front().command.value.size() == large.size());
+}
+
 TEST_CASE("Raft follower does not persist unchanged heartbeats",
           "[raft][persistence][regression]") {
   auto storage = std::make_shared<CountingStorage>();
@@ -140,6 +197,30 @@ TEST_CASE("Raft repairs a conflicting follower suffix", "[raft][replication]") {
   REQUIRE(committed.size() == 1);
   REQUIRE(committed.front().command.value == "new");
   REQUIRE(follower.currentTerm() == 2);
+}
+
+TEST_CASE("Raft follower commits only entries verified by the request",
+          "[raft][replication][regression]") {
+  RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
+  AppendEntriesRequest oldLeader{1,
+                                 1,
+                                 0,
+                                 0,
+                                 {LogEntry{1, command("a", 1)},
+                                  LogEntry{1, command("stale-b", 2)},
+                                  LogEntry{1, command("stale-c", 3)}},
+                                 0};
+  REQUIRE(follower.handleAppendEntries(oldLeader).success);
+
+  // The new leader has only confirmed index 1 in this request, even though
+  // its own commit index is higher. Indices 2..3 may still conflict.
+  const AppendEntriesRequest partialBatch{2, 3, 1, 1, {}, 3};
+  REQUIRE(follower.handleAppendEntries(partialBatch).success);
+  REQUIRE(follower.commitIndex() == 1);
+
+  const auto committed = follower.takeCommitted();
+  REQUIRE(committed.size() == 1);
+  REQUIRE(committed.front().command.value == "a");
 }
 
 TEST_CASE("Raft rejects candidates with stale logs", "[raft][election]") {

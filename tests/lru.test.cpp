@@ -100,6 +100,39 @@ TEST_CASE("LRU: zero capacity stores nothing", "[lru]") {
 
 // 可选：随机操作烟雾测试（不做严格断言，只保证不崩溃且命中率在合理范围）
 // 你如果嫌慢可以删掉这个 case
+TEST_CASE("LRU: accepts any integer capacity type", "[lru][boundary]") {
+  LruCache<int, int> fromLong(2L);
+  LruCache<int, int> fromSize(std::size_t{2});
+  LruCache<int, int> fromNegative(-1);
+
+  fromLong.put(1, 10);
+  fromSize.put(1, 10);
+  fromNegative.put(1, 10);
+
+  int value = 0;
+  REQUIRE(fromLong.get(1, value));
+  REQUIRE(fromSize.get(1, value));
+  REQUIRE_FALSE(fromNegative.get(1, value));
+}
+
+TEST_CASE("LRU: destroying and purging a large cache does not overflow the stack",
+          "[lru][regression]") {
+  constexpr int entryCount = 1'000'000;
+  {
+    LruCache<int, int> cache(entryCount);
+    for (int key = 0; key < entryCount; ++key)
+      cache.put(key, key);
+
+    cache.purge();
+    int value = 0;
+    REQUIRE_FALSE(cache.get(0, value));
+
+    for (int key = 0; key < entryCount; ++key)
+      cache.put(key, key);
+  }
+  SUCCEED();
+}
+
 TEST_CASE("LRU: random workload smoke test", "[lru][smoke]") {
   const int CAP = 50;
   const int OPS = 20000;
@@ -188,6 +221,25 @@ TEST_CASE("LRU-K: evicted history does not retain stale values", "[lruk]") {
 
   std::string value;
   REQUIRE_FALSE(cache.get(1, value));
+}
+
+TEST_CASE("LRU-K: zero history capacity falls back to direct admission",
+          "[lruk][boundary]") {
+  LruKCache<int, std::string> cache(2, 0, 3);
+  cache.put(1, "a");
+
+  std::string value;
+  REQUIRE(cache.get(1, value));
+  REQUIRE(value == "a");
+}
+
+TEST_CASE("LRU-K: put on a cached key updates the value in place", "[lruk]") {
+  LruKCache<int, std::string> cache(2, 10, 2);
+  cache.put(1, "a");
+  REQUIRE(cache.get(1) == "a");
+
+  cache.put(1, "b");
+  REQUIRE(cache.get(1) == "b");
 }
 
 TEST_CASE("LRU-K: polymorphic remove and purge clear history", "[lruk]") {

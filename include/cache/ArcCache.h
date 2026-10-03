@@ -3,6 +3,7 @@
 #include "cache/ICachePolicy.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <list>
 #include <mutex>
@@ -13,15 +14,14 @@ namespace cppcache::cache {
 template <typename Key, typename Value>
 class ArcCache : public ICachePolicy<Key, Value> {
 public:
-  explicit ArcCache(std::size_t capacity = 10,
-                    std::size_t /* transformThreshold */ = 2)
-      : capacity_(capacity) {}
+  explicit ArcCache(std::size_t capacity = 10) : capacity_(capacity) {}
 
-  explicit ArcCache(int capacity, int transformThreshold = 2)
-      : ArcCache(capacity > 0 ? static_cast<std::size_t>(capacity) : 0,
-                 transformThreshold > 0
-                     ? static_cast<std::size_t>(transformThreshold)
-                     : std::size_t{1}) {}
+  // Accepts any integer type without overload ambiguity; a negative capacity
+  // stores nothing.
+  template <std::integral Integer>
+  explicit ArcCache(Integer capacity)
+      : ArcCache(capacity > 0 ? static_cast<std::size_t>(capacity)
+                              : std::size_t{0}) {}
 
   ~ArcCache() override = default;
 
@@ -71,6 +71,9 @@ public:
     addResidentToFront(t1_, t1Positions_, key, value);
   }
 
+  // A ghost hit (key in B1/B2) is a miss here and does not adapt the T1 target.
+  // Callers are expected to load the value and put() it, and put() performs
+  // the ARC adaptation, so each ghost hit is counted once.
   bool get(const Key &key, Value &value) override {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -204,10 +207,10 @@ private:
 
   std::unordered_map<Key, Value> values_;
 
-  // ARC replaces the former ArcLruPart/ArcLfuPart split with four lists:
-  // T1/B1 cover recent entries and their ghosts (the old LRU-side role), while
-  // T2/B2 cover repeatedly accessed entries and their ghosts (the old
-  // "LFU-side" role). T2 is still ordered by recency; it is not an LFU cache.
+  // T1: entries seen once recently. T2: entries seen at least twice.
+  // B1/B2: ghost keys (no values) recently evicted from T1/T2, used to adapt
+  // targetT1Size_. All four lists are ordered by recency (front = newest);
+  // T2 tracks repeated access, not access counts, so it is not an LFU list.
   KeyList t1_;
   KeyList t2_;
   KeyList b1_;

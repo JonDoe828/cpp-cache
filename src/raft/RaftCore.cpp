@@ -5,6 +5,17 @@
 #include <utility>
 
 namespace cppcache::raft {
+namespace {
+
+// Wire size of an entry: term (8), operation (1), three length-prefixed
+// strings (4 each), and request id (8).
+std::size_t encodedSizeEstimate(const LogEntry &entry) {
+  const auto &command = entry.command;
+  return 29 + command.key.size() + command.value.size() +
+         command.clientId.size();
+}
+
+} // namespace
 
 RaftCore::RaftCore(NodeId id, std::vector<NodeId> peers,
                    std::shared_ptr<IRaftStorage> storage)
@@ -105,10 +116,17 @@ RaftCore::makeAppendEntries(NodeId peer) const {
   const LogIndex previous = next - 1;
 
   std::vector<LogEntry> entries;
-  if (next <= lastLogIndexLocked()) {
-    const auto begin =
-        log_.begin() + static_cast<std::ptrdiff_t>(offsetOf(next));
-    entries.assign(begin, log_.end());
+  std::size_t batchBytes = 0;
+  for (std::size_t offset = next <= lastLogIndexLocked() ? offsetOf(next)
+                                                         : log_.size();
+       offset < log_.size() && entries.size() < kMaxAppendEntriesPerRequest;
+       ++offset) {
+    const LogEntry &entry = log_[offset];
+    const std::size_t entryBytes = encodedSizeEstimate(entry);
+    if (!entries.empty() && batchBytes + entryBytes > kMaxAppendBytesPerRequest)
+      break;
+    entries.push_back(entry);
+    batchBytes += entryBytes;
   }
   return AppendEntriesRequest{currentTerm_, id_, previous, termAt(previous),
                               std::move(entries), commitIndex_};
@@ -164,14 +182,19 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
     persistentStateChanged = true;
   }
 
-  if (request.leaderCommit > commitIndex_) {
-    commitIndex_ = std::min(request.leaderCommit, lastLogIndexLocked());
+  // Entries past this index were not checked against the leader's log and may
+  // still conflict, so they must not be committed yet.
+  const LogIndex lastVerifiedIndex =
+      request.previousLogIndex + request.entries.size();
+  const LogIndex newCommitIndex =
+      std::min(request.leaderCommit, lastVerifiedIndex);
+  if (newCommitIndex > commitIndex_) {
+    commitIndex_ = newCommitIndex;
     persistentStateChanged = true;
   }
   if (persistentStateChanged)
     persistLocked();
-  return {currentTerm_, true, request.previousLogIndex + request.entries.size(),
-          request.previousLogIndex + request.entries.size() + 1};
+  return {currentTerm_, true, lastVerifiedIndex, lastVerifiedIndex + 1};
 }
 
 void RaftCore::recordAppendEntriesResponse(

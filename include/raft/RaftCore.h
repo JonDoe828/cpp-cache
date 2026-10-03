@@ -14,6 +14,13 @@ namespace cppcache::raft {
 
 class RaftCore {
 public:
+  // Upper bounds for one AppendEntries request, so a lagging follower is
+  // caught up in several frames instead of one request that exceeds the
+  // transport's entry-count or frame-size limits. A single entry larger than
+  // the byte budget is still sent on its own.
+  static constexpr std::size_t kMaxAppendEntriesPerRequest = 1000;
+  static constexpr std::size_t kMaxAppendBytesPerRequest = 4 * 1024 * 1024;
+
   RaftCore(NodeId id, std::vector<NodeId> peers,
            std::shared_ptr<IRaftStorage> storage);
 

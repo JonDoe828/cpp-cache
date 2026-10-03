@@ -86,6 +86,56 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
 - Raft RPC uses a fixed-size blocking worker pool. Connections that stall while
   sending a frame can occupy workers until the socket timeout expires; the
   transport does not include slow-client protection or non-blocking I/O.
+- Elections do not use PreVote. A node that was partitioned keeps starting
+  elections and raising its term; when it reconnects, the higher term forces
+  the current leader to step down and triggers an unnecessary election.
+- Snapshots are sent as a single `InstallSnapshot` frame and stored as a single
+  field in the Raft state file, both capped at 64 MiB. The encoded KV state must
+  stay below that limit; chunked snapshot transfer is not implemented.
+
+## Design Trade-offs and Possible Extensions
+
+These are deliberate simplifications. Each note records what the current design
+costs and what a production-grade alternative would look like.
+
+### Whole-state persistence vs. a write-ahead log
+
+`FileRaftStorage` rewrites the complete state (term, vote, snapshot, and every
+retained log entry) to a temporary file, fsyncs it, and atomically renames it
+on every change.
+
+- **Current approach:** recovery is trivial because the file is always a
+  complete, consistent image, and there is no torn-write handling to get wrong.
+  The cost of each append grows with log length plus snapshot size, so
+  `snapshotThreshold` doubles as the bound on write cost.
+- **WAL alternative:** keep term/vote in a small metadata file and append log
+  entries to segmented files with a per-record CRC. Appends become O(entry
+  size), conflicts become a tail truncation, and compaction deletes old
+  segments. Recovery must scan segments and discard a partially written tail.
+  Group commit, which fsyncs a batch of client writes at once, is the next step
+  after that.
+- **When it matters:** only for disk-backed throughput. The published benchmark
+  uses `MemoryRaftStorage`, so a file-backed benchmark should come before this
+  change.
+
+### Serial RPC fan-out vs. per-peer replication
+
+`RaftNode` contacts peers one after another during elections and replication.
+Each call can block for up to the RPC timeout.
+
+- **Current approach:** a single thread owns replication, so `nextIndex` and
+  `matchIndex` updates for a peer are naturally ordered and easy to reason
+  about. The cost is that one slow or unreachable peer delays heartbeats to
+  healthy peers, which inflates failover time and can cause spurious elections.
+- **Lightweight parallel fan-out:** issue the per-peer calls concurrently and
+  wait for all of them. `RaftCore` is already internally synchronized, so this
+  is a small change, but each round still waits for the slowest peer.
+- **Per-peer replicators:** give each peer a dedicated replication loop that is
+  woken by new entries or the heartbeat timer, with at most one in-flight RPC
+  per peer. Clients wait on a commit-index condition variable instead of
+  polling. This decouples peers completely and is the design used by
+  production Raft libraries, at the cost of a substantially more complex
+  threading model.
 
 ## Build and Test
 

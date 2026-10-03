@@ -3,6 +3,7 @@
 #include "cache/ICachePolicy.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <list>
@@ -18,14 +19,21 @@ namespace cppcache::cache {
 template <typename Key, typename Value>
 class LfuCache : public ICachePolicy<Key, Value> {
 public:
-  explicit LfuCache(std::size_t capacity, int maxAverageNum = 1000000)
+  static constexpr int kDefaultMaxAverageNum = 1000000;
+
+  explicit LfuCache(std::size_t capacity,
+                    int maxAverageNum = kDefaultMaxAverageNum)
       : capacity_(capacity),
         maxAverageNum_(maxAverageNum > 0
                            ? static_cast<std::size_t>(maxAverageNum)
                            : std::size_t{1}) {}
 
-  explicit LfuCache(int capacity, int maxAverageNum = 1000000)
-      : LfuCache(capacity > 0 ? static_cast<std::size_t>(capacity) : 0,
+  // Accepts any integer type without overload ambiguity; a negative capacity
+  // stores nothing.
+  template <std::integral Integer>
+  explicit LfuCache(Integer capacity, int maxAverageNum = kDefaultMaxAverageNum)
+      : LfuCache(capacity > 0 ? static_cast<std::size_t>(capacity)
+                              : std::size_t{0},
                  maxAverageNum) {}
 
   ~LfuCache() override = default;
@@ -181,7 +189,9 @@ private:
 template <typename Key, typename Value>
 class ShardedLfuCache : public ICachePolicy<Key, Value> {
 public:
-  ShardedLfuCache(std::size_t capacity, int sliceNum, int maxAverageNum = 10)
+  ShardedLfuCache(
+      std::size_t capacity, int sliceNum,
+      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
       : capacity_(capacity), sliceNum_(resolveSliceCount(capacity, sliceNum)) {
     const std::size_t baseSize = capacity_ / sliceNum_;
     const std::size_t remainder = capacity_ % sliceNum_;

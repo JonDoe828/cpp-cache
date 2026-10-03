@@ -6,3 +6,6 @@
 
 # Local Raft node state
 data/
+
+# Local task notes
+TODO.md

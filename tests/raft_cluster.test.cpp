@@ -178,6 +178,31 @@ TEST_CASE("Raft installs a snapshot on a lagging follower",
   }));
 }
 
+TEST_CASE("Raft catches up a follower that lags by several append batches",
+          "[raft][cluster][replication]") {
+  ThreeNodeCluster cluster(0);
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  const NodeId leader = *cluster.leader();
+  NodeId lagging = 3;
+  if (lagging == leader)
+    lagging = 2;
+  cluster.transport->isolate(lagging);
+
+  const std::uint64_t writes =
+      cppcache::raft::RaftCore::kMaxAppendEntriesPerRequest + 10;
+  for (std::uint64_t request = 1; request <= writes; ++request) {
+    REQUIRE(cluster.nodes.at(leader)
+                ->submit(put("value-" + std::to_string(request), request), 2s)
+                .status == ClientStatus::Committed);
+  }
+
+  cluster.transport->heal(lagging);
+  const std::string lastValue = "value-" + std::to_string(writes);
+  REQUIRE(waitUntil(
+      [&] { return cluster.nodes.at(lagging)->localRead("key") == lastValue; },
+      10s));
+}
+
 TEST_CASE("Raft worker survives repeated concurrent leader step-down",
           "[raft][cluster][regression]") {
   ThreeNodeCluster cluster(2);

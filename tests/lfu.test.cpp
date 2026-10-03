@@ -137,6 +137,21 @@ TEST_CASE("LFU: negative capacity stores nothing", "[lfu][boundary]") {
   REQUIRE_FALSE(cache.get(1, value));
 }
 
+TEST_CASE("LFU: accepts any integer capacity type", "[lfu][boundary]") {
+  LfuCache<int, int> fromLong(2L);
+  LfuCache<int, int> fromSize(std::size_t{2}, 100);
+  LfuCache<int, int> fromNegative(-1);
+
+  fromLong.put(1, 10);
+  fromSize.put(1, 10);
+  fromNegative.put(1, 10);
+
+  int value = 0;
+  REQUIRE(fromLong.get(1, value));
+  REQUIRE(fromSize.get(1, value));
+  REQUIRE_FALSE(fromNegative.get(1, value));
+}
+
 TEST_CASE("Sharded LFU: basic put/get works across slices", "[sharded-lfu]") {
   // sliceNum=2，容量总 10（每片 ceil(10/2)=5）
   ShardedLfuCache<int, std::string> cache(/*capacity*/ 10, /*sliceNum*/ 2,

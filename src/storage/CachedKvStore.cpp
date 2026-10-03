@@ -27,6 +27,8 @@ std::optional<std::string> CachedKvStore::get(const std::string &key) {
 
 void CachedKvStore::put(const std::string &key, const std::string &value) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // Invalidate first: if either put below throws, the cache must not keep
+  // serving the old value.
   cache_.remove(key);
   backingStore_->put(key, value);
   cache_.put(key, value);

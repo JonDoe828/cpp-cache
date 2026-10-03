@@ -2,9 +2,10 @@
 
 #include "cache/ICachePolicy.h"
 #include <algorithm>
-#include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,12 +18,14 @@ namespace cppcache::cache {
 template <typename Key, typename Value>
 class LruCache : public ICachePolicy<Key, Value> {
 public:
-  explicit LruCache(std::size_t capacity) : capacity_(capacity) {
-    initializeList();
-  }
+  explicit LruCache(std::size_t capacity) : capacity_(capacity) {}
 
-  explicit LruCache(int capacity)
-      : LruCache(capacity > 0 ? static_cast<std::size_t>(capacity) : 0) {}
+  // Accepts any integer type without overload ambiguity; a negative capacity
+  // stores nothing.
+  template <std::integral Integer>
+  explicit LruCache(Integer capacity)
+      : LruCache(capacity > 0 ? static_cast<std::size_t>(capacity)
+                              : std::size_t{0}) {}
 
   ~LruCache() override = default;
 
@@ -32,25 +35,25 @@ public:
       return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = nodeMap_.find(key);
-    if (it != nodeMap_.end()) {
-      // 如果在当前容器中,则更新value,并调用get方法，代表该数据刚被访问
-      updateExistingNode(it->second, value);
+    if (updateIfPresentLocked(key, value))
       return;
-    }
 
-    addNewNode(key, value);
+    if (positions_.size() >= capacity_)
+      evictLeastRecent();
+
+    entries_.emplace_front(key, value);
+    positions_.emplace(key, entries_.begin());
   }
 
   bool get(const Key &key, Value &value) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = nodeMap_.find(key);
-    if (it != nodeMap_.end()) {
-      moveToMostRecent(it->second);
-      value = it->second->getValue();
-      return true;
-    }
-    return false;
+    auto it = positions_.find(key);
+    if (it == positions_.end())
+      return false;
+
+    moveToMostRecent(it->second);
+    value = it->second->second;
+    return true;
   }
 
   Value get(const Key &key) override {
@@ -65,118 +68,72 @@ public:
   // 删除指定元素
   virtual void remove(const Key &key) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = nodeMap_.find(key);
-    if (it != nodeMap_.end()) {
-      removeNode(it->second);
-      nodeMap_.erase(it);
-    }
+    auto it = positions_.find(key);
+    if (it == positions_.end())
+      return;
+
+    entries_.erase(it->second);
+    positions_.erase(it);
   }
 
   virtual void purge() {
     std::lock_guard<std::mutex> lock(mutex_);
-    nodeMap_.clear();
-    initializeList();
+    positions_.clear();
+    entries_.clear();
+  }
+
+protected:
+  // Updates the value and refreshes recency only if the key is already cached.
+  // Lets subclasses probe and update with one lookup and no value copy.
+  bool updateIfPresent(const Key &key, const Value &value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return updateIfPresentLocked(key, value);
   }
 
 private:
-  struct Node {
-    Key key_;
-    Value value_;
-    // std::size_t accessCount_{1};
-    std::weak_ptr<Node> prev_;
-    std::shared_ptr<Node> next_;
+  // std::list nodes are released iteratively, unlike a shared_ptr chain whose
+  // destructor recurses once per node. Front is the most recently used entry.
+  using EntryList = std::list<std::pair<Key, Value>>;
+  using PositionMap = std::unordered_map<Key, typename EntryList::iterator>;
 
-    Node() = default;
-    Node(const Key &key, const Value &value) : key_(key), value_(value) {}
+  bool updateIfPresentLocked(const Key &key, const Value &value) {
+    auto it = positions_.find(key);
+    if (it == positions_.end())
+      return false;
 
-    const Key &getKey() const { return key_; }
-    const Value &getValue() const { return value_; }
-    void setValue(const Value &value) { value_ = value; }
-
-    // std::size_t getAccessCount() const { return accessCount_; }
-    // void incrementAccessCount() { ++accessCount_; }
-  };
-
-  using NodePtr = std::shared_ptr<Node>;
-  using NodeMap = std::unordered_map<Key, NodePtr>;
-
-  void initializeList() {
-    // 创建首尾虚拟节点
-    dummyHead_ = std::make_shared<Node>();
-    dummyTail_ = std::make_shared<Node>();
-    dummyHead_->next_ = dummyTail_;
-    dummyTail_->prev_ = dummyHead_;
+    it->second->second = value;
+    moveToMostRecent(it->second);
+    return true;
   }
 
-  void updateExistingNode(NodePtr node, const Value &value) {
-    node->setValue(value);
-    moveToMostRecent(node);
+  void moveToMostRecent(typename EntryList::iterator position) {
+    entries_.splice(entries_.begin(), entries_, position);
   }
 
-  void addNewNode(const Key &key, const Value &value) {
-    if (nodeMap_.size() >= capacity_) {
-      evictLeastRecent();
-    }
-
-    NodePtr newNode = std::make_shared<Node>(key, value);
-    insertNode(newNode);
-    nodeMap_.try_emplace(key, newNode);
-  }
-
-  // 将该节点移动到最新的位置
-  void moveToMostRecent(NodePtr node) {
-    removeNode(node);
-    insertNode(node);
-  }
-
-  void removeNode(NodePtr node) {
-    auto prev = node->prev_.lock();
-    auto next = node->next_;
-    if (!prev || !next)
-      return; // 不在链上或 dummy
-
-    prev->next_ = next;
-    next->prev_ = prev;
-
-    node->next_.reset();
-    node->prev_.reset();
-  }
-
-  // 从尾部插入结点
-  void insertNode(NodePtr node) {
-    auto prev = dummyTail_->prev_.lock();
-    assert(prev && "LRU list invariant broken: tail must have prev");
-
-    node->next_ = dummyTail_;
-    node->prev_ = prev;
-    prev->next_ = node;
-    dummyTail_->prev_ = node;
-  }
-
-  // 驱逐最近最少访问
   void evictLeastRecent() {
-    NodePtr leastRecent = dummyHead_->next_;
-    if (!leastRecent || leastRecent == dummyTail_)
-      return; // 空链表不驱逐
-    removeNode(leastRecent);
-    nodeMap_.erase(leastRecent->getKey());
+    if (entries_.empty())
+      return;
+    positions_.erase(entries_.back().first);
+    entries_.pop_back();
   }
 
-private:
-  std::size_t capacity_; // 缓存容量
-  NodeMap nodeMap_;      // key -> Node
+  std::size_t capacity_;
   std::mutex mutex_;
-  NodePtr dummyHead_; // 虚拟头结点
-  NodePtr dummyTail_;
+  EntryList entries_;
+  PositionMap positions_;
 };
 
 // LRU优化：Lru-k版本。 通过继承的方式进行再优化
 template <typename Key, typename Value>
 class LruKCache : public LruCache<Key, Value> {
 public:
+  // Without history capacity, access counts cannot accumulate and no key could
+  // ever reach k, so a non-positive historyCapacity falls back to k = 1 (plain
+  // LRU admission).
   LruKCache(int capacity, int historyCapacity, int k)
       : LruCache<Key, Value>(capacity),
-        k_(k > 0 ? static_cast<std::size_t>(k) : std::size_t{1}),
+        k_(k > 0 && historyCapacity > 0 ? static_cast<std::size_t>(k)
+                                        : std::size_t{1}),
         historyList_(
             std::make_unique<LruCache<Key, HistoryEntry>>(historyCapacity)) {}
 
@@ -208,11 +165,8 @@ public:
 
   void put(const Key &key, const Value &value) override {
     std::lock_guard<std::mutex> lock(k_mutex_);
-    Value existingValue{};
-    if (LruCache<Key, Value>::get(key, existingValue)) {
-      LruCache<Key, Value>::put(key, value);
+    if (this->updateIfPresent(key, value))
       return;
-    }
 
     HistoryEntry history;
     (void)historyList_->get(key, history);

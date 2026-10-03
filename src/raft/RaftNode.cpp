@@ -256,32 +256,39 @@ std::size_t RaftNode::replicateAll() {
   return successes;
 }
 
+// Returns true once the peer acknowledged at least one AppendEntries in this
+// term. Keeps sending batches until the peer has the whole log or the attempt
+// budget for this round runs out; the next heartbeat continues from there.
 bool RaftNode::replicatePeer(NodeId peer) {
   auto activeTransport = transport();
+  bool acknowledged = false;
   for (int attempt = 0; attempt < 32 && core_.role() == Role::Leader;
        ++attempt) {
     auto snapshotRequest = core_.makeInstallSnapshot(peer);
     if (snapshotRequest) {
       auto response = activeTransport->installSnapshot(peer, *snapshotRequest);
       if (!response)
-        return false;
+        return acknowledged;
       core_.recordInstallSnapshotResponse(peer, *response,
                                           snapshotRequest->lastIncludedIndex);
       if (!response->success)
-        return false;
+        return acknowledged;
     }
 
     const auto request = core_.makeAppendEntries(peer);
     if (!request)
-      return false;
+      return acknowledged;
     auto response = activeTransport->appendEntries(peer, *request);
     if (!response)
-      return false;
+      return acknowledged;
     core_.recordAppendEntriesResponse(peer, *response);
-    if (response->success)
-      return true;
+    if (response->success) {
+      acknowledged = true;
+      if (response->matchIndex >= core_.lastLogIndex())
+        return true;
+    }
   }
-  return false;
+  return acknowledged;
 }
 
 void RaftNode::applyCommitted() {

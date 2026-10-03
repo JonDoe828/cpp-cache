@@ -61,6 +61,21 @@ TEST_CASE("ARC: zero capacity stores nothing", "[arc][boundary]") {
   REQUIRE(cache.size() == 0);
 }
 
+TEST_CASE("ARC: accepts any integer capacity type", "[arc][boundary]") {
+  ArcCache<int, int> fromLong(2L);
+  ArcCache<int, int> fromSize(std::size_t{2});
+  ArcCache<int, int> fromNegative(-1);
+
+  fromLong.put(1, 10);
+  fromSize.put(1, 10);
+  fromNegative.put(1, 10);
+
+  int value = 0;
+  REQUIRE(fromLong.get(1, value));
+  REQUIRE(fromSize.get(1, value));
+  REQUIRE_FALSE(fromNegative.get(1, value));
+}
+
 TEST_CASE("ARC: concurrent reads and writes preserve capacity",
           "[arc][thread]") {
   ArcCache<int, int> cache(32);
