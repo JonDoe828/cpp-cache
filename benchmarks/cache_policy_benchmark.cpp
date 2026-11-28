@@ -1,3 +1,8 @@
+// Measures the hit rate of five cache policies (LRU, LFU, ARC, LRU-K and
+// LFU-Aging) on three deterministic synthetic workloads. A `get` miss does not
+// load the key: only `put` fills a cache, so the numbers reflect which keys
+// each policy chooses to keep, not a read-through loader.
+
 #include "cache/ArcCache.h"
 #include "cache/ICachePolicy.h"
 #include "cache/LfuCache.h"
@@ -19,296 +24,259 @@ using cppcache::cache::LruKCache;
 
 namespace {
 
-// 辅助函数：打印结果
-void printResults(const std::string &testName, int capacity,
-                  const std::vector<std::uint64_t> &get_operations,
-                  const std::vector<std::uint64_t> &hits) {
-  std::cout << "=== " << testName << " 结果汇总 ===\n";
-  std::cout << "缓存大小: " << capacity << "\n";
+using Policy = ICachePolicy<int, std::string>;
 
-  std::vector<std::string> names;
-  if (hits.size() == 3) {
-    names = {"LRU", "LFU", "ARC"};
-  } else if (hits.size() == 4) {
-    names = {"LRU", "LFU", "ARC", "LRU-K"};
-  } else if (hits.size() == 5) {
-    names = {"LRU", "LFU", "ARC", "LRU-K", "LFU-Aging"};
+// LRU-K promotes a key after this many accesses.
+constexpr int kLruKAccessCount = 2;
+
+// LFU-Aging halves frequencies once the average frequency per cached entry
+// exceeds this value, so stale hot keys eventually lose their lead.
+constexpr int kAgingThreshold = 10;
+
+struct NamedPolicy {
+  std::string name;
+  Policy *policy;
+};
+
+struct Result {
+  std::string name;
+  std::uint64_t hits = 0;
+  std::uint64_t gets = 0;
+};
+
+// One scenario-specific step: which key is touched and whether it is a put.
+struct Operation {
+  int key;
+  bool isPut;
+};
+
+// The five policies under test, built with the same capacity.
+// `historyCapacity` is the LRU-K history size; it is set to cover the
+// scenario's whole key space so that the history itself never evicts.
+class PolicySet {
+public:
+  PolicySet(int capacity, int historyCapacity)
+      : lru_(capacity), lfu_(capacity), arc_(capacity),
+        lruK_(capacity, historyCapacity, kLruKAccessCount),
+        lfuAging_(capacity, kAgingThreshold) {}
+
+  std::array<NamedPolicy, 5> policies() {
+    return {{{"LRU", &lru_},
+             {"LFU", &lfu_},
+             {"ARC", &arc_},
+             {"LRU-K", &lruK_},
+             {"LFU-Aging", &lfuAging_}}};
   }
 
-  for (std::size_t i = 0; i < hits.size(); ++i) {
-    const auto ops = get_operations[i];
-    const auto h = hits[i];
-    const double hitRate =
-        (ops == 0)
-            ? 0.0
-            : (100.0 * static_cast<double>(h) / static_cast<double>(ops));
+private:
+  LruCache<int, std::string> lru_;
+  LfuCache<int, std::string> lfu_;
+  ArcCache<int, std::string> arc_;
+  LruKCache<int, std::string> lruK_;
+  LfuCache<int, std::string> lfuAging_;
+};
 
-    std::cout << (i < names.size() ? names[i]
-                                   : "Algorithm " + std::to_string(i + 1))
-              << " - 命中率: " << std::fixed << std::setprecision(2) << hitRate
-              << "% " << "(" << h << "/" << ops << ")\n";
+class Rng {
+public:
+  explicit Rng(std::uint32_t seed) : gen_(seed) {}
+
+  // Uniform in [0, 99]; used for percentage decisions.
+  int percent() { return uniformInt(0, 99); }
+
+  // Uniform in [lo, hi], both inclusive.
+  int uniformInt(int lo, int hi) {
+    std::uniform_int_distribution<int> dist(lo, hi);
+    return dist(gen_);
   }
 
+private:
+  std::mt19937 gen_;
+};
+
+// Parameters shared by every scenario.
+struct ScenarioConfig {
+  const char *title;
+  int capacity;
+  int historyCapacity;
+  int warmUpKeys;
+  int operations;
+  std::uint32_t seed;
+};
+
+void printResults(const ScenarioConfig &config,
+                  const std::vector<Result> &results) {
+  std::cout << "=== " << config.title << " ===\n";
+  std::cout << "Cache capacity: " << config.capacity << "\n";
+
+  for (const Result &result : results) {
+    const double hitRate = result.gets == 0
+                               ? 0.0
+                               : 100.0 * static_cast<double>(result.hits) /
+                                     static_cast<double>(result.gets);
+    std::cout << result.name << " - hit rate: " << std::fixed
+              << std::setprecision(2) << hitRate << "% (" << result.hits << "/"
+              << result.gets << ")\n";
+  }
   std::cout << "\n";
 }
 
-// 用 distribution 替代 gen()%N，消除符号比较 + 减少随机偏差
-struct Rng {
-  std::mt19937 gen;
-  std::uniform_int_distribution<int> pct{0, 99}; // 0..99
+// Replays the scenario against every policy with an identical random stream.
+// Each policy is first warmed up with keys [0, warmUpKeys), then runs
+// `operations` steps. `makeNextOperation` is called once per policy and
+// returns a callable `Operation(Rng &, int op)`, so per-policy state (such as a
+// scan cursor) restarts from scratch. The callable must draw from the Rng in a
+// fixed order: whether the step is a put first, then the key.
+template <typename MakeNextOperation>
+void runScenario(const ScenarioConfig &config, MakeNextOperation makeNextOp) {
+  PolicySet set(config.capacity, config.historyCapacity);
+  std::vector<Result> results;
 
-  explicit Rng(std::uint32_t seed) : gen(seed) {}
+  for (const NamedPolicy &entry : set.policies()) {
+    Rng rng(config.seed);
+    Result result{entry.name};
+    auto nextOp = makeNextOp();
 
-  int percent() { return pct(gen); }
+    for (int key = 0; key < config.warmUpKeys; ++key) {
+      entry.policy->put(key, "value" + std::to_string(key));
+    }
 
-  int uniform_int(int lo, int hi) {
-    std::uniform_int_distribution<int> dist(lo, hi);
-    return dist(gen);
+    for (int op = 0; op < config.operations; ++op) {
+      const Operation step = nextOp(rng, op);
+      if (step.isPut) {
+        entry.policy->put(step.key, "value" + std::to_string(step.key));
+      } else {
+        std::string value;
+        ++result.gets;
+        if (entry.policy->get(step.key, value)) {
+          ++result.hits;
+        }
+      }
+    }
+    results.push_back(result);
   }
-};
+
+  printResults(config, results);
+}
+
+// 70% of accesses go to a small hot set, 30% to a large cold set; 30% puts.
+void runHotKeys() {
+  constexpr int kHotKeys = 20;
+  constexpr int kColdKeys = 5000;
+  constexpr int kPutPercent = 30;
+  constexpr int kHotPercent = 70;
+
+  const ScenarioConfig config{
+      .title = "Hot keys",
+      .capacity = 20,
+      .historyCapacity = kHotKeys + kColdKeys,
+      .warmUpKeys = kHotKeys,
+      .operations = 500000,
+      .seed = 0xCACE0001u,
+  };
+
+  runScenario(config, [] {
+    return [](Rng &rng, int) {
+      const bool isPut = rng.percent() < kPutPercent;
+      const int key = rng.percent() < kHotPercent
+                          ? rng.uniformInt(0, kHotKeys - 1)
+                          : kHotKeys + rng.uniformInt(0, kColdKeys - 1);
+      return Operation{key, isPut};
+    };
+  });
+}
+
+// Cyclic scan over a loop larger than the cache, mixed with random jumps
+// inside the loop and accesses outside it; 20% puts.
+void runLoopScan() {
+  constexpr int kLoopSize = 500;
+  constexpr int kPutPercent = 20;
+
+  const ScenarioConfig config{
+      .title = "Loop scan",
+      .capacity = 50,
+      .historyCapacity = kLoopSize * 2,
+      .warmUpKeys = kLoopSize / 5,
+      .operations = 200000,
+      .seed = 0xCACE0002u,
+  };
+
+  runScenario(config, [] {
+    return [cursor = 0](Rng &rng, int op) mutable {
+      const bool isPut = rng.percent() < kPutPercent;
+      int key;
+      const int slot = op % 100;
+      if (slot < 60) { // sequential scan
+        key = cursor;
+        cursor = (cursor + 1) % kLoopSize;
+      } else if (slot < 90) { // random jump inside the loop
+        key = rng.uniformInt(0, kLoopSize - 1);
+      } else { // outside the loop
+        key = kLoopSize + rng.uniformInt(0, kLoopSize - 1);
+      }
+      return Operation{key, isPut};
+    };
+  });
+}
+
+// Five equal phases with different access patterns and put ratios.
+void runWorkloadShift() {
+  constexpr int kOperations = 80000;
+  constexpr int kPhaseLength = kOperations / 5;
+  constexpr int kLocalityStride = 800;
+  static constexpr std::array<int, 5> kPutPercentByPhase = {15, 30, 10, 25, 20};
+
+  const ScenarioConfig config{
+      .title = "Workload shift",
+      .capacity = 30,
+      .historyCapacity = 500,
+      .warmUpKeys = 30,
+      .operations = kOperations,
+      .seed = 0xCACE0003u,
+  };
+
+  runScenario(config, [] {
+    return [](Rng &rng, int op) {
+      const int phase = op / kPhaseLength;
+      const bool isPut = rng.percent() < kPutPercentByPhase[phase];
+
+      int key;
+      switch (phase) {
+      case 0: // tiny hot set
+        key = rng.uniformInt(0, 4);
+        break;
+      case 1: // wide random range
+        key = rng.uniformInt(0, 399);
+        break;
+      case 2: // sequential scan
+        key = (op - kPhaseLength * 2) % 100;
+        break;
+      case 3: { // random within one of five rotating 15-key regions
+        const int region = (op / kLocalityStride) % 5;
+        key = region * 15 + rng.uniformInt(0, 14);
+        break;
+      }
+      default: { // mix of hot, medium and wide ranges
+        const int r = rng.percent();
+        if (r < 40) {
+          key = rng.uniformInt(0, 4);
+        } else if (r < 70) {
+          key = rng.uniformInt(5, 49);
+        } else {
+          key = rng.uniformInt(50, 399);
+        }
+        break;
+      }
+      }
+      return Operation{key, isPut};
+    };
+  });
+}
 
 } // namespace
 
-void testHotDataAccess() {
-  std::cout << "\n=== 测试场景1：热点数据访问测试 ===\n";
-
-  constexpr int CAPACITY = 20;
-  constexpr int OPERATIONS = 500000;
-  constexpr int HOT_KEYS = 20;
-  constexpr int COLD_KEYS = 5000;
-
-  LruCache<int, std::string> lru(CAPACITY);
-  LfuCache<int, std::string> lfu(CAPACITY);
-  ArcCache<int, std::string> arc(CAPACITY);
-
-  // LRU-K:
-  // - 主缓存容量 CAPACITY
-  // - 历史记录容量：HOT_KEYS + COLD_KEYS
-  // - k=2
-  LruKCache<int, std::string> lruk(CAPACITY, HOT_KEYS + COLD_KEYS, 2);
-
-  // LFU-Aging（你原来传了两个参数）
-  LfuCache<int, std::string> lfuAging(CAPACITY, 20000);
-
-  std::array<ICachePolicy<int, std::string> *, 5> caches = {&lru, &lfu, &arc,
-                                                            &lruk, &lfuAging};
-
-  std::vector<std::uint64_t> hits(caches.size(), 0);
-  std::vector<std::uint64_t> get_operations(caches.size(), 0);
-
-  // 这些分布只依赖常量，放外面复用
-  std::uniform_int_distribution<int> hotKey(0, HOT_KEYS - 1);
-  std::uniform_int_distribution<int> coldKey(0, COLD_KEYS - 1);
-
-  for (std::size_t i = 0; i < caches.size(); ++i) {
-    Rng rng(0xCACE0001u);
-    // 预热：插 HOT_KEYS
-    for (int key = 0; key < HOT_KEYS; ++key) {
-      caches[i]->put(key, "value" + std::to_string(key));
-    }
-
-    for (int op = 0; op < OPERATIONS; ++op) {
-      const bool isPut = (rng.percent() < 30); // 30% 写
-      int key;
-
-      // 70% 热点，30% 冷点
-      if (rng.percent() < 70) {
-        key = hotKey(rng.gen);
-      } else {
-        key = HOT_KEYS + coldKey(rng.gen);
-      }
-
-      if (isPut) {
-        const std::string value =
-            "value" + std::to_string(key) + "_v" + std::to_string(op % 100);
-        caches[i]->put(key, value);
-      } else {
-        std::string result;
-        ++get_operations[i];
-        if (caches[i]->get(key, result)) {
-          ++hits[i];
-        }
-      }
-    }
-  }
-
-  printResults("热点数据访问测试", CAPACITY, get_operations, hits);
-}
-
-void testLoopPattern() {
-  std::cout << "\n=== 测试场景2：循环扫描测试 ===\n";
-
-  constexpr int CAPACITY = 50;
-  constexpr int LOOP_SIZE = 500;
-  constexpr int OPERATIONS = 200000;
-
-  LruCache<int, std::string> lru(CAPACITY);
-  LfuCache<int, std::string> lfu(CAPACITY);
-  ArcCache<int, std::string> arc(CAPACITY);
-
-  // LRU-K:
-  // - 历史记录容量：LOOP_SIZE * 2
-  // - k=2
-  LruKCache<int, std::string> lruk(CAPACITY, LOOP_SIZE * 2, 2);
-
-  LfuCache<int, std::string> lfuAging(CAPACITY, 3000);
-
-  std::array<ICachePolicy<int, std::string> *, 5> caches = {&lru, &lfu, &arc,
-                                                            &lruk, &lfuAging};
-
-  std::vector<std::uint64_t> hits(caches.size(), 0);
-  std::vector<std::uint64_t> get_operations(caches.size(), 0);
-
-  std::uniform_int_distribution<int> inLoop(0, LOOP_SIZE - 1);
-
-  for (std::size_t i = 0; i < caches.size(); ++i) {
-    Rng rng(0xCACE0002u);
-    // 预热：加载 20%
-    for (int key = 0; key < LOOP_SIZE / 5; ++key) {
-      caches[i]->put(key, "loop" + std::to_string(key));
-    }
-
-    int current_pos = 0;
-
-    for (int op = 0; op < OPERATIONS; ++op) {
-      const bool isPut = (rng.percent() < 20); // 20% 写
-      int key;
-
-      const int mod100 = op % 100;
-      if (mod100 < 60) { // 60% 顺序扫描
-        key = current_pos;
-        current_pos = (current_pos + 1) % LOOP_SIZE;
-      } else if (mod100 < 90) { // 30% 随机跳跃
-        key = inLoop(rng.gen);
-      } else { // 10% 范围外
-        key = LOOP_SIZE + inLoop(rng.gen);
-      }
-
-      if (isPut) {
-        const std::string value =
-            "loop" + std::to_string(key) + "_v" + std::to_string(op % 100);
-        caches[i]->put(key, value);
-      } else {
-        std::string result;
-        ++get_operations[i];
-        if (caches[i]->get(key, result)) {
-          ++hits[i];
-        }
-      }
-    }
-  }
-
-  printResults("循环扫描测试", CAPACITY, get_operations, hits);
-}
-
-void testWorkloadShift() {
-  std::cout << "\n=== 测试场景3：工作负载剧烈变化测试 ===\n";
-
-  constexpr int CAPACITY = 30;
-  constexpr int OPERATIONS = 80000;
-  constexpr int PHASE_LENGTH = OPERATIONS / 5;
-
-  LruCache<int, std::string> lru(CAPACITY);
-  LfuCache<int, std::string> lfu(CAPACITY);
-  ArcCache<int, std::string> arc(CAPACITY);
-  LruKCache<int, std::string> lruk(CAPACITY, 500, 2);
-  LfuCache<int, std::string> lfuAging(CAPACITY, 10000);
-
-  std::array<ICachePolicy<int, std::string> *, 5> caches = {&lru, &lfu, &arc,
-                                                            &lruk, &lfuAging};
-
-  std::vector<std::uint64_t> hits(caches.size(), 0);
-  std::vector<std::uint64_t> get_operations(caches.size(), 0);
-
-  // 预建一些常用分布（避免到处 %）
-  std::uniform_int_distribution<int> hot5(0, 4);
-  std::uniform_int_distribution<int> range400(0, 399);
-  std::uniform_int_distribution<int> range100(0, 99);
-  std::uniform_int_distribution<int> in15(0, 14);
-  std::uniform_int_distribution<int> mid45(0, 44);
-  std::uniform_int_distribution<int> big350(0, 349);
-
-  for (std::size_t i = 0; i < caches.size(); ++i) {
-    Rng rng(0xCACE0003u);
-    // 预热：30 个键
-    for (int key = 0; key < 30; ++key) {
-      caches[i]->put(key, "init" + std::to_string(key));
-    }
-
-    for (int op = 0; op < OPERATIONS; ++op) {
-      const int phase = op / PHASE_LENGTH;
-
-      // 概率就是百分比 0..99，用 int（避免 size_t/int 混比较）
-      int putProbability = 20;
-      switch (phase) {
-      case 0:
-        putProbability = 15;
-        break;
-      case 1:
-        putProbability = 30;
-        break;
-      case 2:
-        putProbability = 10;
-        break;
-      case 3:
-        putProbability = 25;
-        break;
-      case 4:
-        putProbability = 20;
-        break;
-      default:
-        putProbability = 20;
-        break;
-      }
-
-      const bool isPut = (rng.percent() < putProbability);
-
-      int key = 0;
-      if (op < PHASE_LENGTH) {
-        // 阶段1：热点 5
-        key = hot5(rng.gen);
-      } else if (op < PHASE_LENGTH * 2) {
-        // 阶段2：大范围随机 400
-        key = range400(rng.gen);
-      } else if (op < PHASE_LENGTH * 3) {
-        // 阶段3：顺序扫描 100
-        key = (op - PHASE_LENGTH * 2) % 100;
-      } else if (op < PHASE_LENGTH * 4) {
-        // 阶段4：局部性随机：5 个区域 * 15
-        const int locality = (op / 800) % 5;
-        key = locality * 15 + in15(rng.gen);
-      } else {
-        // 阶段5：混合访问
-        const int r = rng.percent();
-        if (r < 40) {
-          key = hot5(rng.gen);
-        } else if (r < 70) {
-          key = 5 + mid45(rng.gen); // 5..49
-        } else {
-          key = 50 + big350(rng.gen); // 50..399
-        }
-      }
-
-      if (isPut) {
-        const std::string value =
-            "value" + std::to_string(key) + "_p" + std::to_string(phase);
-        caches[i]->put(key, value);
-      } else {
-        std::string result;
-        ++get_operations[i];
-        if (caches[i]->get(key, result)) {
-          ++hits[i];
-        }
-      }
-    }
-  }
-
-  printResults("工作负载剧烈变化测试", CAPACITY, get_operations, hits);
-}
-
 int main() {
-  testHotDataAccess();
-  testLoopPattern();
-  testWorkloadShift();
+  runHotKeys();
+  runLoopScan();
+  runWorkloadShift();
   return 0;
 }

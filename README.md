@@ -58,7 +58,11 @@ flowchart LR
 ```
 
 - `InMemoryKvStore` provides a thread-safe in-memory authoritative store.
-- `CachedKvStore` adds a bounded local LRU cache in front of any `IKvStore`.
+- `CachedKvStore` adds a bounded local LRU cache in front of any `IKvStore`. It
+  shows read-through caching with invalidation on write, and uses `LruCache`
+  directly because `ICachePolicy` has no `remove` or `purge`. With the
+  in-memory store behind it there is nothing slower to hide, so it costs read
+  throughput instead of saving it (see the measurements below).
 - `KvStateMachine` applies deterministic put, append, and erase commands,
   rejects duplicate client requests within a bounded client window, and
   snapshots both data and deduplication state.
@@ -83,15 +87,26 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   from an evicted client are no longer guaranteed to be recognized as retries.
 - Each RPC opens a new TCP connection. Persistent peer connections and
   connection pooling are outside the current scope.
-- Raft RPC uses a fixed-size blocking worker pool. Connections that stall while
-  sending a frame can occupy workers until the socket timeout expires; the
-  transport does not include slow-client protection or non-blocking I/O.
+- A fixed-size worker pool receives frames with a deadline. Two more workers
+  serve client requests. The queues have limits on connections, client request
+  count, and total queued client bytes. Queueing time counts against the
+  request's timeout, and workers drop expired requests before submitting them.
 - Elections do not use PreVote. A node that was partitioned keeps starting
   elections and raising its term; when it reconnects, the higher term forces
   the current leader to step down and triggers an unnecessary election.
-- Snapshots are sent as a single `InstallSnapshot` frame and stored as a single
-  field in the Raft state file, both capped at 64 MiB. The encoded KV state must
-  stay below that limit; chunked snapshot transfer is not implemented.
+- The encoded snapshot payload is capped at 64 MiB on disk and over TCP. The
+  `InstallSnapshot` frame has room for the payload plus its protocol fields.
+  If the state exceeds the payload limit, the node skips compaction and retains
+  the committed log for restart and follower catch-up. It tries again after
+  another `snapshotThreshold` entries. The file store still has a retained-log
+  limit of one million entries.
+- Snapshots are taken synchronously on the apply path every `snapshotThreshold`
+  entries. Encoding 1M small keys (24 MiB) takes about 0.5 s, longer than the
+  default election timeout, so compaction at that size triggers elections (see
+  the measurements below).
+- The Raft log stores `KvCommand` values directly instead of opaque bytes, and
+  the leader's no-op entry is a `KvOperation`. This avoids one encoding layer,
+  but `raft_lib` can only replicate this KV state machine.
 
 ## Design Trade-offs and Possible Extensions
 
@@ -114,9 +129,12 @@ on every change.
   segments. Recovery must scan segments and discard a partially written tail.
   Group commit, which fsyncs a batch of client writes at once, is the next step
   after that.
-- **When it matters:** only for disk-backed throughput. The published benchmark
-  uses `MemoryRaftStorage`, so a file-backed benchmark should come before this
-  change.
+- **What it costs:** every committed write triggers four full-state saves
+  across a three-node cluster: two on the leader, which also persists the
+  commit index, and one on each follower. The published benchmark uses
+  `MemoryRaftStorage`; with `FileRaftStorage` the same cluster commits about 26
+  writes per second, and even in memory the cost grows with the stored data
+  (see the measurements below).
 
 ### Serial RPC fan-out vs. per-peer replication
 
@@ -127,6 +145,9 @@ Each call can block for up to the RPC timeout.
   `matchIndex` updates for a peer are naturally ordered and easy to reason
   about. The cost is that one slow or unreachable peer delays heartbeats to
   healthy peers, which inflates failover time and can cause spurious elections.
+  It also delays every write: with one follower timing out on each call
+  instead of failing fast, writes drop to about 2 per second (see the
+  measurements below).
 - **Lightweight parallel fan-out:** issue the per-peer calls concurrently and
   wait for all of them. `RaftCore` is already internally synchronized, so this
   is a small change, but each round still waits for the slowest peer.
@@ -136,6 +157,127 @@ Each call can block for up to the RPC timeout.
   polling. This decouples peers completely and is the design used by
   production Raft libraries, at the cost of a substantially more complex
   threading model.
+
+### Measured cost of these simplifications
+
+One-off measurements taken on 2026-11-14 in a local WSL2 environment with GCC
+13.3.0: Release build, three nodes in one process over `InProcessTransport`,
+library default timeouts. They come from a throwaway harness rather than the
+repository's benchmarks, and are here to size the trade-offs above, not to be
+compared across hosts.
+
+| Scenario | Result |
+| --- | --- |
+| Sequential writes with `FileRaftStorage` | about 26 writes/s, p50 38 ms |
+| One `FileRaftStorage::save` | about 9 ms with an empty snapshot, about 60 ms with a 60 MiB snapshot |
+| Sequential writes with `MemoryRaftStorage` and 100k / 400k / 1M small keys stored (`snapshotThreshold` 100) | about 590 / 90 / 40 writes/s |
+| 300 writes with 1M keys stored | 8 to 11 elections; none, and about 80 writes/s, with compaction disabled |
+| One follower unreachable: calls fail at once vs. block for the 300 ms RPC timeout (simulated) | about 50,000 vs. 2 writes/s, p50 600 ms |
+| Single-threaded reads, `CachedKvStore` vs. bare `InMemoryKvStore` | about 2 vs. 6 million/s with uniform keys; 10 vs. 15 million/s with 90% of reads on 512 hot keys |
+
+## Bugs Found and Fixed
+
+Defects found by code review and by fault injection on the in-process cluster:
+partitions through `InProcessTransport`, and a storage double that fails on
+demand. Each was reproduced first and then fixed with a local change; the
+before and after numbers come from those reproductions.
+
+### 1. A deposed leader reported a lost write as committed
+
+- **Symptom:** a leader that had been partitioned away answered `Committed` for
+  a write that the new leader had overwritten. It happened in 3 of 40
+  partition-and-heal trials, and the key was missing on a linearizable read.
+- **Cause:** `RaftNode::submit` only waited for `commitIndex >= index`. An index
+  does not identify an entry: after a leader change the same slot can hold
+  another leader's entry.
+- **Fix:** `RaftCore::append` returns the index and the term, and `submit` waits
+  until the entry with exactly that term is applied. If the slot is applied
+  with another term it returns `NotLeader`; the client's retry is deduplicated
+  by request id. Waiters are keyed by index and term, because the same index
+  can be handed out again after the node loses and regains leadership.
+- **Check:** 0 of 60 trials. Tests: "Raft submit reports NotLeader when its
+  entry was overwritten" and "Raft submit does not return another request's
+  result at a reused log index".
+
+### 2. An old snapshot rolled a follower's state machine back
+
+- **Symptom:** after a former leader rejoined, three committed keys were
+  missing on that node only.
+- **Cause:** the node had applied index 16 when the new leader sent it a
+  snapshot taken at index 13, because the conflict hint pointed below the
+  leader's own snapshot. `RaftCore` kept `lastApplied` at 16, but `RaftNode`
+  restored the state machine from the snapshot anyway, so entries 14 to 16
+  were never applied again.
+- **Fix:** restore only when the snapshot is ahead of what the state machine
+  has applied.
+- **Check:** the same scenario leaves all three nodes identical. Test: "Raft
+  ignores a snapshot older than the applied index".
+
+### 3. Entries were acknowledged after a failed disk write
+
+- **Symptom:** with a failing disk, a follower answered success for entries
+  that were not on disk, and after a restart it could vote twice in one term.
+- **Cause:** `RaftCore` changes memory first and saves second. When `save`
+  threw, memory stayed ahead of disk; the leader's retry found nothing left to
+  change, skipped the save and was acknowledged.
+- **Fix:** fail-stop. After a failed save the core refuses every protocol call,
+  the worker reports the failure and the node exits. A restart reloads the
+  last durable state. The node halts the same way when applying a committed
+  entry throws, so a failed apply cannot leave entries marked as applied.
+- **Check:** tests "Raft follower does not acknowledge entries after a failed
+  save", "Raft voter does not grant a vote after a failed save" and "Raft does
+  not skip committed entries after an apply failure".
+
+### 4. The client gave up while the cluster was electing a leader
+
+- **Symptom:** a `put` issued right after the leader was killed failed within
+  5 ms in 5 of 5 trials, although a new leader was elected about half a second
+  later.
+- **Cause:** `TcpKvClient` tried each server once and returned `Timeout` when
+  none of them was the leader.
+- **Fix:** retry every 50 ms until the client timeout, always with the same
+  client id and request id, so a write whose first attempt did take effect is
+  recognised as a duplicate instead of being applied twice.
+- **Check:** 12 of 12 trials succeed and read back. Test: "TCP client retries
+  until a replacement leader is elected".
+
+### 5. `TcpTransport::stop()` could hang forever
+
+- **Symptom:** shutdown hung in 3 of about 49,500 start/stop cycles. A debugger
+  showed `stop()` blocked in `join` and one worker blocked in
+  `pthread_cond_wait`.
+- **Cause:** a lost wakeup. `stop()` cleared `running_` and called `notify_all`
+  without holding the mutex under which the workers' wait predicate reads
+  `running_`, so a worker between its predicate check and its wait missed the
+  notification.
+- **Fix:** clear the flag while holding that mutex.
+- **Check:** no hang in about 224,000 cycles.
+
+### 6. Destroying a large `LruCache` overflowed the stack
+
+- **Symptom:** destroying a cache holding 1,000,000 entries crashed with a
+  segmentation fault.
+- **Cause:** entries were chained through `std::shared_ptr`, so releasing the
+  head released the next node recursively, one stack frame per entry.
+- **Fix:** keep the entries in a `std::list` and move them with `splice`; the
+  list frees its nodes in a loop.
+- **Check:** test "LRU: destroying and purging a large cache does not overflow
+  the stack".
+
+### 7. A new leader could serve a stale read
+
+- **Symptom:** a read on a freshly elected leader returned `Committed` with no
+  value for a key whose write the previous leader had already acknowledged.
+- **Cause:** `RaftNode::read` only checked that a majority answered in the
+  current round. A new leader does not yet know how far its predecessor
+  committed; it learns that when an entry of its own term, the no-op it
+  appends on election, is committed. With the write and the no-op in separate
+  AppendEntries batches, losing the second RPC left the write uncommitted on
+  the new leader while the round still counted a majority.
+- **Fix:** serve a read only after a majority round and once an entry of the
+  leader's own term is committed.
+- **Check:** test "Raft leader does not serve a read before its own entry
+  commits".
 
 ## Build and Test
 
@@ -153,6 +295,9 @@ cmake -S . -B build-app -DBUILD_TESTING=OFF \
 cmake --build build-app
 ```
 
+Sources follow the LLVM style selected by `.clang-format`; run
+`clang-format -i` on changed files.
+
 ### ThreadSanitizer
 
 Build and run the full suite with ThreadSanitizer separately from ASan/UBSan:
@@ -169,6 +314,19 @@ The `setarch ... -R` wrapper disables ASLR only for the test process tree. It
 avoids the `ThreadSanitizer: unexpected memory mapping` startup failure seen on
 some WSL2 and Linux hosts; it does not suppress ThreadSanitizer findings.
 
+### AddressSanitizer and UndefinedBehaviorSanitizer
+
+```bash
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+  -DCPP_CACHE_ENABLE_ASAN=ON
+cmake --build build-asan -j2
+ctest --test-dir build-asan --output-on-failure
+```
+
+An undefined-behaviour report fails the test instead of only printing. This
+option cannot be combined with `CPP_CACHE_ENABLE_TSAN`. CI runs the Release,
+ThreadSanitizer, and AddressSanitizer builds as three separate jobs.
+
 ## Reproducible Raft Benchmark
 
 The benchmark exercises a three-node cluster in one process. Sequential write
@@ -184,8 +342,8 @@ cmake --build build-release --target raft_benchmark -j2
 ./build-release/raft_benchmark --operations 2000 --rounds 5 --failovers 7
 ```
 
-The cache-policy workload comparison is available separately as
-`./build-release/cache_policy_benchmark`.
+The cache-policy workload comparison is a separate executable; see
+[Cache Policy Benchmark](#cache-policy-benchmark).
 
 Example result measured on 2026-08-21 in a local WSL2 environment with GCC
 13.3.0:
@@ -197,6 +355,34 @@ Example result measured on 2026-08-21 in a local WSL2 environment with GCC
 
 Results depend on the host and scheduler. The executable prints every sample so
 the summary can be checked rather than inferred from a single run.
+
+## Cache Policy Benchmark
+
+`cache_policy_benchmark` replays three workloads with fixed seeds against every
+policy and prints the hit rate of `get`. Repeated runs print the same numbers.
+
+```bash
+cmake --build build-release --target cache_policy_benchmark -j2
+./build-release/cache_policy_benchmark
+```
+
+| Workload | Capacity | LRU | LFU | ARC | LRU-K | LFU-Aging |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot keys: 70% of accesses on 20 keys, the rest on 5,000 | 20 | 49.71% | 66.91% | 66.59% | 62.85% | 66.96% |
+| Loop scan over 500 keys with random jumps | 50 | 4.56% | 8.85% | 7.40% | 20.62% | 8.85% |
+| Workload shift: five phases with different patterns | 30 | 54.60% | 38.48% | 55.34% | 61.93% | 55.69% |
+
+- LFU is the weakest policy when the workload shifts (38.48%); aging brings it
+  back to 55.69%, level with LRU and ARC.
+- ARC needs no parameter and stays close to the better of LRU and LFU in the
+  hot-key and shift workloads.
+- LRU-K (k = 2) leads in the scan and shift workloads; it pays for that with a
+  separate history list.
+
+Between 10% and 30% of operations are `put`. A `get` miss does not load the
+key, so only writes fill the cache, and ARC only adapts on `put`. LFU-Aging
+uses `maxAverageNum = 10` in every workload; the library default is an average
+of 1,000,000 accesses per entry, which none of these workloads reaches.
 
 ## Run a Three-Node Cluster
 
@@ -213,7 +399,9 @@ Start each command in a separate terminal:
   --peer 1=127.0.0.1:7001 --peer 2=127.0.0.1:7002 --data data/node3.raft
 ```
 
-Use any node address; the CLI retries until it finds the leader:
+Use any node address. The CLI shares a three-second budget across socket I/O
+and retries, which is normally enough to ride out a leader election. Hostname
+lookup uses the system's synchronous resolver.
 
 ```bash
 SERVERS=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003

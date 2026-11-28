@@ -8,6 +8,8 @@
 
 namespace cppcache::storage {
 
+// IKvStore decorator that puts an LRU cache in front of a backing store. One
+// mutex serializes all operations.
 class CachedKvStore final : public IKvStore {
 public:
   CachedKvStore(std::unique_ptr<IKvStore> backingStore,

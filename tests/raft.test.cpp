@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 using cppcache::raft::AppendEntriesRequest;
@@ -33,6 +34,20 @@ public:
 
   PersistedRaftState state;
   std::size_t saveCount{0};
+};
+
+class SwitchableStorage final : public cppcache::raft::IRaftStorage {
+public:
+  PersistedRaftState load() const override { return state; }
+
+  void save(const PersistedRaftState &newState) override {
+    if (fail)
+      throw std::runtime_error("injected save failure");
+    state = newState;
+  }
+
+  PersistedRaftState state;
+  bool fail{false};
 };
 
 KvCommand command(std::string value, std::uint64_t requestId = 1) {
@@ -74,7 +89,7 @@ TEST_CASE("Raft commits an entry only after majority replication",
   RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
   elect(leader, follower, 2);
 
-  REQUIRE(leader.append(command("value")) == 2);
+  REQUIRE(leader.append(command("value"))->index == 2);
   REQUIRE(leader.commitIndex() == 0);
 
   auto request = leader.makeAppendEntries(2);
@@ -199,6 +214,23 @@ TEST_CASE("Raft repairs a conflicting follower suffix", "[raft][replication]") {
   REQUIRE(follower.currentTerm() == 2);
 }
 
+TEST_CASE("Raft conflict hint stops after the snapshot boundary",
+          "[raft][snapshot][replication]") {
+  RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
+  REQUIRE(follower.handleInstallSnapshot({1, 1, 5, 1, "snapshot"}).success);
+  REQUIRE(
+      follower
+          .handleAppendEntries(
+              {1, 1, 5, 1, {{1, command("old")}, {1, command("old", 2)}}, 5})
+          .success);
+
+  const auto conflict = follower.handleAppendEntries({2, 3, 7, 2, {}, 5});
+  REQUIRE_FALSE(conflict.success);
+  REQUIRE(conflict.nextIndexHint == 6);
+  REQUIRE(follower.handleAppendEntries({2, 3, 5, 1, {{2, command("new")}}, 6})
+              .success);
+}
+
 TEST_CASE("Raft follower commits only entries verified by the request",
           "[raft][replication][regression]") {
   RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
@@ -238,8 +270,8 @@ TEST_CASE("Raft compacts and installs snapshots", "[raft][snapshot]") {
   RaftCore source(1, {}, std::make_shared<MemoryRaftStorage>());
   source.startElection();
   REQUIRE(source.role() == Role::Leader);
-  REQUIRE(source.append(command("one", 1)) == 2);
-  REQUIRE(source.append(command("two", 2)) == 3);
+  REQUIRE(source.append(command("one", 1))->index == 2);
+  REQUIRE(source.append(command("two", 2))->index == 3);
   REQUIRE(source.takeCommitted().size() == 3);
   source.compact(3, "snapshot-data");
 
@@ -274,8 +306,7 @@ TEST_CASE("file Raft storage round-trips durable state",
   rawState.read(headerAndTerm.data(),
                 static_cast<std::streamsize>(headerAndTerm.size()));
   REQUIRE(headerAndTerm.substr(0, 8) == "CPPRAFT4");
-  REQUIRE(headerAndTerm.substr(8, 8) ==
-          std::string("\0\0\0\0\0\0\0\4", 8));
+  REQUIRE(headerAndTerm.substr(8, 8) == std::string("\0\0\0\0\0\0\0\4", 8));
 
   const PersistedRaftState actual = storage.load();
   REQUIRE(actual.currentTerm == expected.currentTerm);
@@ -292,13 +323,34 @@ TEST_CASE("file Raft storage round-trips durable state",
   std::filesystem::remove(path);
 }
 
+TEST_CASE("file Raft storage rejects state it cannot load back",
+          "[raft][persistence]") {
+  const auto suffix =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("cpp-cache-raft-limit-" + std::to_string(suffix) + ".bin");
+
+  FileRaftStorage storage(path);
+  PersistedRaftState valid;
+  valid.currentTerm = 7;
+  storage.save(valid);
+
+  PersistedRaftState oversized;
+  oversized.currentTerm = 8;
+  oversized.snapshot.assign(64u * 1024 * 1024 + 1, 'x');
+  REQUIRE_THROWS_AS(storage.save(oversized), std::runtime_error);
+  REQUIRE(storage.load().currentTerm == 7);
+
+  std::filesystem::remove(path);
+}
+
 TEST_CASE("Raft replays committed entries after restart",
           "[raft][persistence]") {
   auto storage = std::make_shared<MemoryRaftStorage>();
   {
     RaftCore original(1, {}, storage);
     original.startElection();
-    REQUIRE(original.append(command("durable")) == 2);
+    REQUIRE(original.append(command("durable"))->index == 2);
     REQUIRE(original.commitIndex() == 2);
   }
 
@@ -306,4 +358,29 @@ TEST_CASE("Raft replays committed entries after restart",
   const auto committed = restored.takeCommitted();
   REQUIRE(committed.size() == 2);
   REQUIRE(committed.back().command.value == "durable");
+}
+
+TEST_CASE("Raft follower does not acknowledge entries after a failed save",
+          "[raft][persistence][regression]") {
+  auto storage = std::make_shared<SwitchableStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  const AppendEntriesRequest request{1, 1, 0, 0, {{1, command("v")}}, 0};
+
+  storage->fail = true;
+  REQUIRE_THROWS(follower.handleAppendEntries(request));
+  REQUIRE_THROWS(follower.handleAppendEntries(request));
+
+  storage->fail = false;
+  RaftCore restarted(2, {1, 3}, storage);
+  REQUIRE(restarted.lastLogIndex() == 0);
+}
+
+TEST_CASE("Raft voter does not grant a vote after a failed save",
+          "[raft][persistence][regression]") {
+  auto storage = std::make_shared<SwitchableStorage>();
+  RaftCore voter(2, {1, 3}, storage);
+
+  storage->fail = true;
+  REQUIRE_THROWS(voter.handleRequestVote({5, 1, 0, 0}));
+  REQUIRE_THROWS(voter.handleRequestVote({5, 1, 0, 0}));
 }

@@ -1,24 +1,31 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
+#include "cache/Sharding.h"
 
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
-#include <functional>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace cppcache::cache {
 
+// Least-frequently-used cache. Entries are grouped into per-frequency buckets
+// in insertion order, so within one frequency the entry that reached it first
+// is evicted first. get and put are O(1) on average, except for the call that
+// triggers aging: once the average frequency exceeds `maxAverageNum`, every
+// frequency is halved, which costs O(n log n) in the worst case. One mutex
+// guards each instance.
 template <typename Key, typename Value>
 class LfuCache : public ICachePolicy<Key, Value> {
 public:
+  // Default average-frequency threshold that triggers aging.
   static constexpr int kDefaultMaxAverageNum = 1000000;
 
   explicit LfuCache(std::size_t capacity,
@@ -50,13 +57,28 @@ public:
       return;
     }
 
+    FrequencyList pending;
+    pending.push_back(key);
     if (nodes_.size() >= capacity_)
       evictLeastFrequent();
 
-    auto &bucket = frequencyBuckets_[1];
-    bucket.push_back(key);
-    auto position = std::prev(bucket.end());
-    nodes_.emplace(key, Entry{value, 1, position});
+    try {
+      auto &bucket = frequencyBuckets_[1];
+      nodes_.emplace(key, Entry{value, 1, pending.begin()});
+      bucket.splice(bucket.end(), pending);
+    } catch (...) {
+      auto bucket = frequencyBuckets_.find(1);
+      if (bucket != frequencyBuckets_.end() && bucket->second.empty())
+        frequencyBuckets_.erase(bucket);
+
+      // Eviction may have emptied the old minimum-frequency bucket.
+      minFrequency_ = 0;
+      for (const auto &[frequency, keys] : frequencyBuckets_) {
+        if (minFrequency_ == 0 || frequency < minFrequency_)
+          minFrequency_ = frequency;
+      }
+      throw;
+    }
     minFrequency_ = 1;
     ++totalFrequency_;
     ageIfNeeded();
@@ -79,6 +101,7 @@ public:
     return value;
   }
 
+  // Removes every entry and resets the frequency bookkeeping.
   void purge() {
     std::lock_guard<std::mutex> lock(mutex_);
     nodes_.clear();
@@ -99,44 +122,47 @@ private:
   using NodeMap = std::unordered_map<Key, Entry>;
   using NodeIterator = typename NodeMap::iterator;
 
+  // Moves the entry to the bucket of the next higher frequency.
   void promote(NodeIterator nodeIt) {
     const std::size_t oldFrequency = nodeIt->second.frequency;
-    auto bucketIt = frequencyBuckets_.find(oldFrequency);
-    bucketIt->second.erase(nodeIt->second.position);
+    const std::size_t newFrequency = oldFrequency + 1;
+    auto &oldBucket = frequencyBuckets_.find(oldFrequency)->second;
+    // Creating the destination bucket may throw; nothing has moved yet. It can
+    // rehash the map, which keeps references to the lists valid.
+    auto &newBucket = frequencyBuckets_[newFrequency];
 
-    if (bucketIt->second.empty()) {
-      frequencyBuckets_.erase(bucketIt);
+    // Moving the node keeps the entry's stored iterator valid.
+    newBucket.splice(newBucket.end(), oldBucket, nodeIt->second.position);
+    if (oldBucket.empty()) {
+      frequencyBuckets_.erase(oldFrequency);
       if (minFrequency_ == oldFrequency)
-        minFrequency_ = oldFrequency + 1;
+        minFrequency_ = newFrequency;
     }
 
-    const std::size_t newFrequency = oldFrequency + 1;
-    auto &newBucket = frequencyBuckets_[newFrequency];
-    newBucket.push_back(nodeIt->first);
     nodeIt->second.frequency = newFrequency;
-    nodeIt->second.position = std::prev(newBucket.end());
     ++totalFrequency_;
     ageIfNeeded();
   }
 
+  // Evicts the oldest entry of the lowest-frequency bucket.
   void evictLeastFrequent() {
     auto bucketIt = frequencyBuckets_.find(minFrequency_);
     if (bucketIt == frequencyBuckets_.end() || bucketIt->second.empty())
       return;
 
-    Key key = bucketIt->second.front();
-    bucketIt->second.pop_front();
-
-    auto nodeIt = nodes_.find(key);
+    auto nodeIt = nodes_.find(bucketIt->second.front());
     if (nodeIt != nodes_.end()) {
       totalFrequency_ -= nodeIt->second.frequency;
       nodes_.erase(nodeIt);
     }
+    bucketIt->second.pop_front();
 
     if (bucketIt->second.empty())
       frequencyBuckets_.erase(bucketIt);
   }
 
+  // Halves every frequency (minimum 1) when the average frequency exceeds
+  // maxAverageNum_, so that stale hot entries can eventually be evicted.
   void ageIfNeeded() {
     if (nodes_.empty() || totalFrequency_ / nodes_.size() <= maxAverageNum_)
       return;
@@ -149,6 +175,13 @@ private:
     }
     std::sort(frequencies.begin(), frequencies.end());
 
+    struct AgedEntry {
+      Entry *entry;
+      std::size_t frequency;
+      typename FrequencyList::iterator position;
+    };
+    std::vector<AgedEntry> agedEntries;
+    agedEntries.reserve(nodes_.size());
     std::unordered_map<std::size_t, FrequencyList> rebuiltBuckets;
     std::size_t rebuiltTotal = 0;
     std::size_t rebuiltMinimum = 0;
@@ -164,14 +197,19 @@ private:
             std::max<std::size_t>(1, frequency / 2);
         auto &rebuiltBucket = rebuiltBuckets[agedFrequency];
         rebuiltBucket.push_back(key);
-        nodeIt->second.frequency = agedFrequency;
-        nodeIt->second.position = std::prev(rebuiltBucket.end());
+        agedEntries.push_back({&nodeIt->second, agedFrequency,
+                               std::prev(rebuiltBucket.end())});
         rebuiltTotal += agedFrequency;
         if (rebuiltMinimum == 0 || agedFrequency < rebuiltMinimum)
           rebuiltMinimum = agedFrequency;
       }
     }
 
+    // Publish positions only after every allocation and key copy succeeds.
+    for (const auto &aged : agedEntries) {
+      aged.entry->frequency = aged.frequency;
+      aged.entry->position = aged.position;
+    }
     frequencyBuckets_.swap(rebuiltBuckets);
     totalFrequency_ = rebuiltTotal;
     minFrequency_ = rebuiltMinimum;
@@ -186,29 +224,34 @@ private:
   std::unordered_map<std::size_t, FrequencyList> frequencyBuckets_;
 };
 
+// LFU cache split into independent shards to reduce lock contention. A key
+// always maps to the same shard, and only that shard's mutex is taken. get and
+// put have the same cost as LfuCache.
 template <typename Key, typename Value>
 class ShardedLfuCache : public ICachePolicy<Key, Value> {
 public:
+  // Capacity is divided as evenly as possible across the shards. A
+  // non-positive `shardCount` selects the hardware concurrency.
   ShardedLfuCache(
-      std::size_t capacity, int sliceNum,
+      std::size_t capacity, int shardCount,
       int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
-      : capacity_(capacity), sliceNum_(resolveSliceCount(capacity, sliceNum)) {
-    const std::size_t baseSize = capacity_ / sliceNum_;
-    const std::size_t remainder = capacity_ % sliceNum_;
+      : shardCount_(detail::resolveShardCount(capacity, shardCount)) {
+    const std::size_t baseSize = capacity / shardCount_;
+    const std::size_t remainder = capacity % shardCount_;
 
-    for (std::size_t i = 0; i < sliceNum_; ++i) {
-      const std::size_t sliceSize = baseSize + (i < remainder ? 1 : 0);
-      slices_.emplace_back(
-          std::make_unique<LfuCache<Key, Value>>(sliceSize, maxAverageNum));
+    for (std::size_t i = 0; i < shardCount_; ++i) {
+      const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
+      shards_.emplace_back(
+          std::make_unique<LfuCache<Key, Value>>(shardSize, maxAverageNum));
     }
   }
 
   void put(const Key &key, const Value &value) override {
-    slices_[sliceIndex(key)]->put(key, value);
+    shardFor(key).put(key, value);
   }
 
   bool get(const Key &key, Value &value) override {
-    return slices_[sliceIndex(key)]->get(key, value);
+    return shardFor(key).get(key, value);
   }
 
   Value get(const Key &key) override {
@@ -217,28 +260,19 @@ public:
     return value;
   }
 
+  // Removes every entry from every shard.
   void purge() {
-    for (auto &cache : slices_)
-      cache->purge();
+    for (auto &shard : shards_)
+      shard->purge();
   }
 
 private:
-  static std::size_t resolveSliceCount(std::size_t capacity, int requested) {
-    std::size_t count = requested > 0
-                            ? static_cast<std::size_t>(requested)
-                            : std::max(1u, std::thread::hardware_concurrency());
-    if (capacity > 0)
-      count = std::min(count, capacity);
-    return std::max<std::size_t>(1, count);
+  LfuCache<Key, Value> &shardFor(const Key &key) {
+    return *shards_[detail::shardIndex(key, shardCount_)];
   }
 
-  std::size_t sliceIndex(const Key &key) const {
-    return std::hash<Key>{}(key) % sliceNum_;
-  }
-
-  std::size_t capacity_;
-  std::size_t sliceNum_;
-  std::vector<std::unique_ptr<LfuCache<Key, Value>>> slices_;
+  std::size_t shardCount_;
+  std::vector<std::unique_ptr<LfuCache<Key, Value>>> shards_;
 };
 
 } // namespace cppcache::cache

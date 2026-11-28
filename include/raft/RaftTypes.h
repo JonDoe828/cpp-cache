@@ -2,6 +2,7 @@
 
 #include "storage/KvCommand.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,8 @@ namespace cppcache::raft {
 using NodeId = std::uint32_t;
 using Term = std::uint64_t;
 using LogIndex = std::uint64_t;
+
+inline constexpr std::size_t kMaxSnapshotBytes = 64 * 1024 * 1024;
 
 enum class Role { Follower, Candidate, Leader };
 
@@ -71,8 +74,14 @@ struct PersistedRaftState {
   std::vector<LogEntry> log;
 };
 
+struct LogPosition {
+  LogIndex index{0};
+  Term term{0};
+};
+
 struct CommittedEntry {
   LogIndex index{0};
+  Term term{0};
   storage::KvCommand command;
 };
 

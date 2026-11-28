@@ -9,10 +9,29 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace cppcache::raft {
+namespace {
+
+// Workers serving inbound Raft RPCs.
+constexpr int kRaftRpcWorkerCount = 4;
+// Workers serving inbound client requests, kept separate so slow client
+// operations cannot starve Raft RPCs.
+constexpr int kClientWorkerCount = 2;
+constexpr std::size_t kMaxPendingConnections = 128;
+constexpr std::size_t kMaxQueuedClientRequests = 16;
+constexpr std::size_t kMaxQueuedClientBytes = tcp::kMaxFrameSize;
+// How long the accept loop waits for a connection before re-checking
+// whether the transport is still running.
+constexpr int kAcceptPollIntervalMillis = 100;
+// Extra socket timeout for accepted connections on top of the RPC timeout.
+constexpr std::chrono::milliseconds kAcceptedSocketTimeoutMargin{2000};
+
+} // namespace
 
 TcpTransport::TcpTransport(NodeId localId, Endpoint listenEndpoint,
                            std::unordered_map<NodeId, Endpoint> peers,
@@ -42,17 +61,22 @@ void TcpTransport::start() {
     running_.store(false);
     throw std::runtime_error("failed to listen on TCP endpoint");
   }
-  for (int index = 0; index < 4; ++index)
+  for (int index = 0; index < kRaftRpcWorkerCount; ++index)
     workers_.emplace_back(&TcpTransport::workerLoop, this);
-  for (int index = 0; index < 2; ++index)
+  for (int index = 0; index < kClientWorkerCount; ++index)
     clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
   acceptThread_ = std::thread(&TcpTransport::acceptLoop, this);
 }
 
 void TcpTransport::stop() {
-  if (!running_.exchange(false))
-    return;
+  {
+    // Both queue predicates read running_ under their respective mutexes.
+    std::scoped_lock lock(queueMutex_, clientQueueMutex_);
+    if (!running_.exchange(false))
+      return;
+  }
   queueCondition_.notify_all();
+  clientQueueCondition_.notify_all();
   if (acceptThread_.joinable())
     acceptThread_.join();
   if (listenSocket_ >= 0) {
@@ -64,7 +88,6 @@ void TcpTransport::stop() {
       worker.join();
   }
   workers_.clear();
-  clientQueueCondition_.notify_all();
   for (auto &worker : clientWorkers_) {
     if (worker.joinable())
       worker.join();
@@ -72,8 +95,8 @@ void TcpTransport::stop() {
   clientWorkers_.clear();
   {
     std::lock_guard<std::mutex> lock(queueMutex_);
-    for (const int socket : connections_)
-      ::close(socket);
+    for (const auto &connection : connections_)
+      ::close(connection.socket);
     connections_.clear();
   }
   {
@@ -81,6 +104,7 @@ void TcpTransport::stop() {
     for (const auto &connection : clientConnections_)
       ::close(connection.socket);
     clientConnections_.clear();
+    queuedClientBytes_ = 0;
   }
 }
 
@@ -126,7 +150,7 @@ std::optional<std::string> TcpTransport::call(NodeId target, std::uint8_t type,
 void TcpTransport::acceptLoop() {
   while (running_.load()) {
     pollfd descriptor{listenSocket_, POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, 100);
+    const int ready = ::poll(&descriptor, 1, kAcceptPollIntervalMillis);
     if (ready < 0) {
       if (errno == EINTR)
         continue;
@@ -136,15 +160,20 @@ void TcpTransport::acceptLoop() {
       continue;
     const int socket = ::accept(listenSocket_, nullptr, nullptr);
     if (socket < 0) {
-      if (errno == EINTR)
-        continue;
-      break;
+      // Never leave the loop: a transient failure such as EMFILE must not
+      // leave the node deaf. Back off so exhausted descriptors do not spin.
+      if (errno != EINTR && errno != ECONNABORTED)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
     }
-    tcp::configureTimeout(socket,
-                          rpcTimeout_ + std::chrono::milliseconds(2000));
+    const auto acceptedAt = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> lock(queueMutex_);
-      connections_.push_back(socket);
+      if (!running_.load() || connections_.size() >= kMaxPendingConnections) {
+        ::close(socket);
+        continue;
+      }
+      connections_.push_back({socket, acceptedAt});
     }
     queueCondition_.notify_one();
   }
@@ -152,54 +181,63 @@ void TcpTransport::acceptLoop() {
 
 void TcpTransport::workerLoop() {
   while (true) {
-    int socket = -1;
+    Connection connection;
     {
       std::unique_lock<std::mutex> lock(queueMutex_);
       queueCondition_.wait(
           lock, [&] { return !running_.load() || !connections_.empty(); });
-      if (connections_.empty()) {
-        if (!running_.load())
-          return;
-        continue;
-      }
-      socket = connections_.front();
+      if (!running_.load())
+        return;
+      connection = connections_.front();
       connections_.pop_front();
     }
-    if (!handleConnection(socket))
-      ::close(socket);
+    if (!handleConnection(connection))
+      ::close(connection.socket);
   }
 }
 
 void TcpTransport::clientWorkerLoop() {
   while (true) {
-    ClientConnection connection{-1, {}};
+    ClientConnection connection;
     {
       std::unique_lock<std::mutex> lock(clientQueueMutex_);
       clientQueueCondition_.wait(lock, [&] {
         return !running_.load() || !clientConnections_.empty();
       });
-      if (clientConnections_.empty()) {
-        if (!running_.load())
-          return;
-        continue;
-      }
+      if (!running_.load())
+        return;
       connection = std::move(clientConnections_.front());
       clientConnections_.pop_front();
+      queuedClientBytes_ -= connection.wireBytes;
     }
-    handleClientRequest(connection.socket, connection.payload);
+    handleClientRequest(connection);
     ::close(connection.socket);
   }
 }
 
-bool TcpTransport::handleConnection(int socket) {
+bool TcpTransport::handleConnection(const Connection &connection) {
   try {
-    auto frame = tcp::receiveFrame(socket);
+    const int socket = connection.socket;
+    const auto frameDeadline =
+        connection.acceptedAt + rpcTimeout_ + kAcceptedSocketTimeoutMargin;
+    auto frame = tcp::receiveFrame(socket, frameDeadline);
     if (!frame)
       return false;
     if (frame->first == tcp::kClientRequest) {
+      auto request = tcp::decodeClientRequest(frame->second);
+      const auto deadline = connection.acceptedAt +
+                            std::chrono::milliseconds(request.timeoutMillis);
+      const std::size_t wireBytes = frame->second.size();
       {
         std::lock_guard<std::mutex> lock(clientQueueMutex_);
-        clientConnections_.push_back({socket, std::move(frame->second)});
+        if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||
+            clientConnections_.size() >= kMaxQueuedClientRequests ||
+            wireBytes > kMaxQueuedClientBytes - queuedClientBytes_)
+          return false;
+        clientConnections_.push_back({socket, request.read,
+                                      std::move(request.command), deadline,
+                                      wireBytes});
+        queuedClientBytes_ += wireBytes;
       }
       clientQueueCondition_.notify_one();
       return true;
@@ -209,49 +247,58 @@ bool TcpTransport::handleConnection(int socket) {
       const auto response =
           node_->handleRequestVote(tcp::decodeRequestVote(frame->second));
       (void)tcp::sendFrame(socket, tcp::kRequestVoteResponse,
-                           tcp::encode(response));
+                           tcp::encode(response), frameDeadline);
       break;
     }
     case tcp::kAppendEntries: {
       const auto response =
           node_->handleAppendEntries(tcp::decodeAppendEntries(frame->second));
       (void)tcp::sendFrame(socket, tcp::kAppendEntriesResponse,
-                           tcp::encode(response));
+                           tcp::encode(response), frameDeadline);
       break;
     }
     case tcp::kInstallSnapshot: {
       const auto response = node_->handleInstallSnapshot(
           tcp::decodeInstallSnapshot(frame->second));
       (void)tcp::sendFrame(socket, tcp::kInstallSnapshotResponse,
-                           tcp::encode(response));
+                           tcp::encode(response), frameDeadline);
       break;
     }
     default:
       break;
     }
   } catch (const std::exception &) {
+    // A malformed frame just closes the connection; the caller sees the
+    // missing response as a failed RPC and retries.
   }
   return false;
 }
 
-void TcpTransport::handleClientRequest(int socket, const std::string &payload) {
+void TcpTransport::handleClientRequest(const ClientConnection &connection) {
   try {
-    const auto request = tcp::decodeClientRequest(payload);
-    const auto timeout = std::chrono::milliseconds(request.timeoutMillis);
+    const auto remaining =
+        connection.deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero())
+      return;
+    const auto timeout =
+        std::chrono::ceil<std::chrono::milliseconds>(remaining);
     tcp::ClientWireResponse response;
-    if (request.read) {
-      const auto result = node_->read(request.command.key, timeout);
+    if (connection.read) {
+      const auto result = node_->read(connection.command.key, timeout);
       response.status = result.status;
       response.leaderId = result.leaderId;
       response.value = result.value;
     } else {
-      const auto result = node_->submit(request.command, timeout);
+      const auto result = node_->submit(connection.command, timeout);
       response.status = result.status;
       response.leaderId = result.leaderId;
       response.applyResult = result.result;
     }
-    (void)tcp::sendFrame(socket, tcp::kClientResponse, tcp::encode(response));
+    (void)tcp::sendFrame(connection.socket, tcp::kClientResponse,
+                         tcp::encode(response), connection.deadline);
   } catch (const std::exception &) {
+    // A failed request just closes the connection; the client sees the
+    // missing response as a failed request and retries.
   }
 }
 

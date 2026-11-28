@@ -11,6 +11,10 @@ namespace cppcache::raft {
 
 class RaftNode;
 
+// IRaftTransport that calls RaftNode objects in the same process directly,
+// with link failures that can be injected. Thread-safe via one mutex. It holds
+// raw pointers and does not track calls in flight, so stop every node before
+// destroying any of them.
 class InProcessTransport final : public IRaftTransport {
 public:
   void registerNode(NodeId id, RaftNode *node);

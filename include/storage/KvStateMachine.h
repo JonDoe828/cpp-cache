@@ -31,6 +31,9 @@ struct KvSnapshot {
   std::uint64_t lastApplySequence{0};
 };
 
+// Replicated state machine applying KvCommands to an IKvStore. It remembers
+// the latest request id per client (up to kMaxTrackedClients) so a repeated
+// request is not applied twice. Thread-safe via one mutex.
 class KvStateMachine {
 public:
   static constexpr std::size_t kMaxTrackedClients = 4096;

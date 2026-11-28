@@ -84,7 +84,8 @@ void KvStateMachine::restore(const KvSnapshot &snapshot) {
 
   std::map<std::uint64_t, std::string> clientsBySequence;
   for (const auto &[clientId, record] : snapshot.clients) {
-    if (clientId.empty() || record.requestId == 0 || record.applySequence == 0 ||
+    if (clientId.empty() || record.requestId == 0 ||
+        record.applySequence == 0 ||
         record.applySequence > snapshot.lastApplySequence ||
         !clientsBySequence.emplace(record.applySequence, clientId).second)
       throw std::invalid_argument("snapshot has invalid client records");

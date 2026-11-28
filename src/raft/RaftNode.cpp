@@ -9,6 +9,10 @@
 namespace cppcache::raft {
 namespace {
 
+// Maximum AppendEntries/InstallSnapshot round trips to one peer per
+// replicatePeer call; the next heartbeat continues from there.
+constexpr int kMaxReplicationAttemptsPerPeer = 32;
+
 std::int64_t nowMillis() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -21,13 +25,14 @@ RaftNode::RaftNode(NodeId id, std::vector<NodeId> peers,
                    std::shared_ptr<IRaftStorage> raftStorage,
                    std::unique_ptr<storage::KvStateMachine> stateMachine,
                    RaftNodeOptions options)
-    : id_(id), peers_(std::move(peers)),
-      core_(id, peers_, std::move(raftStorage)),
+    : id_(id), core_(id, std::move(peers), std::move(raftStorage)),
       stateMachine_(std::move(stateMachine)), options_(options),
       appliedIndex_(core_.snapshotIndex()),
-      electionRandom_(static_cast<std::mt19937_64::result_type>(
-          std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                      static_cast<std::mt19937_64::result_type>(id)) {
+      lastSnapshotAttemptIndex_(appliedIndex_),
+      electionRandom_(
+          static_cast<std::mt19937_64::result_type>(
+              std::chrono::steady_clock::now().time_since_epoch().count()) ^
+          static_cast<std::mt19937_64::result_type>(id)) {
   if (!stateMachine_)
     throw std::invalid_argument("raft state machine must not be null");
   if (options_.electionTimeout <= std::chrono::milliseconds::zero() ||
@@ -114,13 +119,23 @@ RaftNode::handleInstallSnapshot(const InstallSnapshotRequest &request) {
   InstallSnapshotResponse response;
   {
     std::lock_guard<std::mutex> lock(applyMutex_);
-    const LogIndex previousSnapshot = core_.snapshotIndex();
-    response = core_.handleInstallSnapshot(request);
-    if (response.success && core_.snapshotIndex() > previousSnapshot) {
-      if (!decodedSnapshot)
-        throw std::logic_error("snapshot was not validated before installation");
-      stateMachine_->restore(*decodedSnapshot);
-      appliedIndex_ = request.lastIncludedIndex;
+    try {
+      response = core_.handleInstallSnapshot(request);
+      if (response.success && request.lastIncludedIndex > appliedIndex_) {
+        if (!decodedSnapshot)
+          throw std::logic_error(
+              "snapshot was not validated before installation");
+        stateMachine_->restore(*decodedSnapshot);
+        appliedIndex_ = request.lastIncludedIndex;
+      }
+      if (response.success)
+        lastSnapshotAttemptIndex_ =
+            std::max(lastSnapshotAttemptIndex_, request.lastIncludedIndex);
+    } catch (...) {
+      // The core may have installed a snapshot the state machine rejected;
+      // stop answering rather than continue with a diverged state.
+      core_.halt();
+      throw;
     }
   }
   if (request.term >= core_.currentTerm())
@@ -135,45 +150,45 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
   if (command.clientId.empty() || command.requestId == 0)
     throw std::invalid_argument("client id and request id are required");
 
-  std::optional<LogIndex> index;
+  std::optional<LogPosition> position;
   {
     std::lock_guard<std::mutex> applyLock(applyMutex_);
-    index = core_.append(command);
-    if (index)
-      pendingResults_.insert(*index);
+    position = core_.append(command);
+    if (position)
+      pendingResults_.try_emplace({position->index, position->term});
   }
-  if (!index)
+  if (!position)
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
+  const SubmissionKey key{position->index, position->term};
 
-  const auto discardPendingResult = [this, index] {
-    std::lock_guard<std::mutex> applyLock(applyMutex_);
-    pendingResults_.erase(*index);
-    applyResults_.erase(*index);
-  };
+  struct PendingResultCleanup {
+    RaftNode &node;
+    SubmissionKey key;
+
+    ~PendingResultCleanup() {
+      std::lock_guard<std::mutex> lock(node.applyMutex_);
+      node.pendingResults_.erase(key);
+    }
+  } cleanup{*this, key};
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   do {
     (void)replicateAll();
     applyCommitted();
-    if (core_.commitIndex() >= *index) {
+    {
       std::lock_guard<std::mutex> applyLock(applyMutex_);
-      auto resultIt = applyResults_.find(*index);
-      std::optional<storage::ApplyResult> result;
-      if (resultIt != applyResults_.end()) {
-        result = resultIt->second;
-        applyResults_.erase(resultIt);
-      }
-      pendingResults_.erase(*index);
-      return {ClientStatus::Committed, id_, std::move(result)};
+      auto &result = pendingResults_.at(key);
+      if (result)
+        return {ClientStatus::Committed, id_, std::move(result)};
+      // The slot was applied, or covered by a snapshot, without this entry.
+      if (appliedIndex_ >= position->index)
+        return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
     }
-    if (core_.role() != Role::Leader) {
-      discardPendingResult();
+    if (core_.role() != Role::Leader)
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
-    }
     std::this_thread::sleep_for(options_.tickInterval);
   } while (std::chrono::steady_clock::now() < deadline);
 
-  discardPendingResult();
   return {ClientStatus::Timeout, core_.leaderId(), std::nullopt};
 }
 
@@ -183,9 +198,11 @@ ReadResult RaftNode::read(const std::string &key,
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
-  const std::size_t majority = (peers_.size() + 1) / 2 + 1;
   do {
-    if (replicateAll() >= majority) {
+    // A leader only knows everything its predecessors committed once an entry
+    // of its own term is committed.
+    if (core_.hasMajority(replicateAll()) &&
+        core_.hasCommittedCurrentTermEntry()) {
       applyCommitted();
       return {ClientStatus::Committed, id_, stateMachine_->get(key)};
     }
@@ -233,7 +250,7 @@ void RaftNode::runElection() {
   resetElectionDeadline();
   const RequestVoteRequest request = core_.startElection();
   auto activeTransport = transport();
-  for (const NodeId peer : peers_) {
+  for (const NodeId peer : core_.peers()) {
     auto response = activeTransport->requestVote(peer, request);
     if (response && core_.recordVote(peer, *response))
       break;
@@ -249,7 +266,7 @@ std::size_t RaftNode::replicateAll() {
   if (core_.role() != Role::Leader)
     return 0;
   std::size_t successes = 1;
-  for (const NodeId peer : peers_) {
+  for (const NodeId peer : core_.peers()) {
     if (replicatePeer(peer))
       ++successes;
   }
@@ -262,7 +279,8 @@ std::size_t RaftNode::replicateAll() {
 bool RaftNode::replicatePeer(NodeId peer) {
   auto activeTransport = transport();
   bool acknowledged = false;
-  for (int attempt = 0; attempt < 32 && core_.role() == Role::Leader;
+  for (int attempt = 0;
+       attempt < kMaxReplicationAttemptsPerPeer && core_.role() == Role::Leader;
        ++attempt) {
     auto snapshotRequest = core_.makeInstallSnapshot(peer);
     if (snapshotRequest) {
@@ -293,19 +311,31 @@ bool RaftNode::replicatePeer(NodeId peer) {
 
 void RaftNode::applyCommitted() {
   std::lock_guard<std::mutex> lock(applyMutex_);
-  const auto entries = core_.takeCommitted();
-  for (const auto &entry : entries) {
-    auto result = stateMachine_->apply(entry.command);
-    if (entry.command.operation != storage::KvOperation::NoOp &&
-        pendingResults_.contains(entry.index))
-      applyResults_[entry.index] = std::move(result);
-    appliedIndex_ = entry.index;
-  }
+  try {
+    const auto entries = core_.takeCommitted();
+    for (const auto &entry : entries) {
+      auto result = stateMachine_->apply(entry.command);
+      auto pending = pendingResults_.find({entry.index, entry.term});
+      if (pending != pendingResults_.end())
+        pending->second.emplace(std::move(result));
+      appliedIndex_ = entry.index;
+    }
 
-  if (options_.snapshotThreshold > 0 &&
-      appliedIndex_ >= core_.snapshotIndex() + options_.snapshotThreshold) {
-    core_.compact(appliedIndex_,
-                  storage::encodeSnapshot(stateMachine_->snapshot()));
+    if (options_.snapshotThreshold > 0 &&
+        appliedIndex_ - lastSnapshotAttemptIndex_ >=
+            options_.snapshotThreshold) {
+      const auto snapshot = storage::encodeSnapshot(stateMachine_->snapshot());
+      // Keep the durable log available when the current state cannot fit.
+      // Wait for another interval before attempting compaction again.
+      if (snapshot.size() <= kMaxSnapshotBytes)
+        core_.compact(appliedIndex_, snapshot);
+      lastSnapshotAttemptIndex_ = appliedIndex_;
+    }
+  } catch (...) {
+    // The state machine may have missed committed entries; stop answering
+    // rather than continue with a diverged state.
+    core_.halt();
+    throw;
   }
 }
 

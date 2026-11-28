@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <new>
 #include <random>
 #include <string>
 
@@ -94,12 +95,10 @@ TEST_CASE("LRU: zero capacity stores nothing", "[lru]") {
   std::string out;
   REQUIRE_FALSE(cache.get(1, out));
 
-  // get(key) 返回默认值（string 就是空）
+  // A miss through get(key) yields a default-constructed value.
   REQUIRE(cache.get(1).empty());
 }
 
-// 可选：随机操作烟雾测试（不做严格断言，只保证不崩溃且命中率在合理范围）
-// 你如果嫌慢可以删掉这个 case
 TEST_CASE("LRU: accepts any integer capacity type", "[lru][boundary]") {
   LruCache<int, int> fromLong(2L);
   LruCache<int, int> fromSize(std::size_t{2});
@@ -115,8 +114,9 @@ TEST_CASE("LRU: accepts any integer capacity type", "[lru][boundary]") {
   REQUIRE_FALSE(fromNegative.get(1, value));
 }
 
-TEST_CASE("LRU: destroying and purging a large cache does not overflow the stack",
-          "[lru][regression]") {
+TEST_CASE(
+    "LRU: destroying and purging a large cache does not overflow the stack",
+    "[lru][regression]") {
   constexpr int entryCount = 1'000'000;
   {
     LruCache<int, int> cache(entryCount);
@@ -157,24 +157,22 @@ TEST_CASE("LRU: random workload smoke test", "[lru][smoke]") {
     }
   }
 
-  // 只做宽松检查：至少执行了 get
   REQUIRE(gets > 0);
-  // 命中率不会是 0（正常情况下应该有命中）
   REQUIRE(hits > 0);
 }
 
 TEST_CASE("LRU-K: put does not immediately enter main cache, get promotes at k",
           "[lruk]") {
-  // main cap=2, history cap=10, k=2
+  // main capacity 2, history capacity 10, k = 2
   LruKCache<int, std::string> cache(2, 10, 2);
 
   cache.put(1, "a");
 
-  // 第一次 get：historyCount 从 1->2 达到 k，且有 historyValueMap 值 =>
-  // 直接提升并返回
+  // put counted as the first access; this get is the second, reaching k, so the
+  // value parked in the history entry is admitted to the main cache.
   REQUIRE(cache.get(1) == "a");
 
-  // 已在主缓存，后续 get 仍是 a
+  // Now served from the main cache.
   REQUIRE(cache.get(1) == "a");
 }
 
@@ -182,23 +180,24 @@ TEST_CASE("LRU-K: key never put cannot be promoted (returns default value)",
           "[lruk]") {
   LruKCache<int, std::string> cache(2, 10, 2);
 
-  // 从没 put 过 => historyValueMap 没值
+  // get never creates history entries, so there is no value to admit.
   REQUIRE(cache.get(42).empty());
-  REQUIRE(cache.get(42).empty()); // 即使次数够了也无法提升
+  REQUIRE(cache.get(42).empty());
 }
 
 TEST_CASE("LRU-K: promotion triggers main cache eviction by LRU order",
           "[lruk]") {
-  // 主缓存容量=1，方便观察驱逐
+  // Main capacity 1 makes evictions easy to observe.
   LruKCache<int, std::string> cache(1, 10, 2);
 
   cache.put(1, "a");
-  REQUIRE(cache.get(1) == "a"); // 提升 1 进入主缓存（k=2）
+  REQUIRE(cache.get(1) == "a"); // admitted to the main cache
 
   cache.put(2, "b");
-  REQUIRE(cache.get(2) == "b"); // 提升 2，会挤掉主缓存里的 1（cap=1）
+  REQUIRE(cache.get(2) == "b"); // admitted, evicting 1 from the main cache
 
-  // 1 被挤出主缓存；并且 1 在提升时 historyValueMap 已删除，无法再恢复值
+  // 1 was evicted, and its history entry was dropped on admission, so the
+  // value cannot be recovered.
   REQUIRE(cache.get(1).empty());
   REQUIRE(cache.get(2) == "b");
 }
@@ -223,6 +222,19 @@ TEST_CASE("LRU-K: evicted history does not retain stale values", "[lruk]") {
   REQUIRE_FALSE(cache.get(1, value));
 }
 
+TEST_CASE("LRU-K: reading absent keys does not evict pending history",
+          "[lruk]") {
+  LruKCache<int, std::string> cache(4, 2, 2);
+  cache.put(1, "one");
+
+  std::string value;
+  REQUIRE_FALSE(cache.get(100, value));
+  REQUIRE_FALSE(cache.get(200, value));
+
+  REQUIRE(cache.get(1, value));
+  REQUIRE(value == "one");
+}
+
 TEST_CASE("LRU-K: zero history capacity falls back to direct admission",
           "[lruk][boundary]") {
   LruKCache<int, std::string> cache(2, 0, 3);
@@ -231,6 +243,19 @@ TEST_CASE("LRU-K: zero history capacity falls back to direct admission",
   std::string value;
   REQUIRE(cache.get(1, value));
   REQUIRE(value == "a");
+}
+
+TEST_CASE("LRU-K: non-positive main capacity disables history",
+          "[lruk][boundary]") {
+  for (int capacity : {0, -1}) {
+    LruKCache<int, int> cache(capacity, 10, 2);
+    cache.put(1, 10);
+
+    int value = 0;
+    REQUIRE_FALSE(cache.get(1, value));
+    REQUIRE(value == 0);
+    REQUIRE(cache.get(1) == 0);
+  }
 }
 
 TEST_CASE("LRU-K: put on a cached key updates the value in place", "[lruk]") {
@@ -257,7 +282,7 @@ TEST_CASE("LRU-K: polymorphic remove and purge clear history", "[lruk]") {
 }
 
 TEST_CASE("Sharded LRU: basic put/get works", "[sharded-lru]") {
-  ShardedLruCache<int, std::string> cache(/*capacity*/ 4, /*sliceNum*/ 2);
+  ShardedLruCache<int, std::string> cache(/*capacity*/ 4, /*shardCount*/ 2);
 
   cache.put(1, "a");
   cache.put(2, "b");
@@ -268,25 +293,25 @@ TEST_CASE("Sharded LRU: basic put/get works", "[sharded-lru]") {
   REQUIRE(cache.get(2, out));
   REQUIRE(out == "b");
 
-  // get(key) 版本
+  // The get(key) overload.
   REQUIRE(cache.get(1) == "a");
   REQUIRE(cache.get(999).empty());
 }
 
-TEST_CASE("Sharded LRU: eviction happens within shard (sliceNum=1)",
+TEST_CASE("Sharded LRU: eviction happens within shard (shardCount=1)",
           "[sharded-lru]") {
-  // sliceNum=1 => 就是一个 LRU，容量=2
-  ShardedLruCache<int, std::string> cache(/*capacity*/ 2, /*sliceNum*/ 1);
+  // A single shard behaves like a plain LRU.
+  ShardedLruCache<int, std::string> cache(/*capacity*/ 2, /*shardCount*/ 1);
 
   cache.put(1, "a");
   cache.put(2, "b");
 
-  // 访问 1，使 2 成为 LRU
+  // Touching 1 makes 2 the least recently used.
   std::string out;
   REQUIRE(cache.get(1, out));
   REQUIRE(out == "a");
 
-  cache.put(3, "c"); // 应该驱逐 2
+  cache.put(3, "c"); // evicts 2
 
   REQUIRE_FALSE(cache.get(2, out));
   REQUIRE(cache.get(1, out));
@@ -295,7 +320,7 @@ TEST_CASE("Sharded LRU: eviction happens within shard (sliceNum=1)",
   REQUIRE(out == "c");
 }
 
-TEST_CASE("Sharded LRU: non-positive slice count has a safe fallback",
+TEST_CASE("Sharded LRU: non-positive shard count has a safe fallback",
           "[sharded-lru][boundary]") {
   ShardedLruCache<int, std::string> cache(2, 0);
   cache.put(1, "a");
@@ -303,4 +328,61 @@ TEST_CASE("Sharded LRU: non-positive slice count has a safe fallback",
   std::string value;
   REQUIRE(cache.get(1, value));
   REQUIRE(value == "a");
+}
+
+namespace {
+
+// Key whose copy constructor throws on the Nth copy after being armed.
+struct FlakyKey {
+  int id{0};
+  static inline int copiesUntilThrow = 0; // 0 = never throw
+
+  FlakyKey() = default;
+  explicit FlakyKey(int value) : id(value) {}
+  FlakyKey(const FlakyKey &other) : id(other.id) {
+    if (copiesUntilThrow > 0 && --copiesUntilThrow == 0)
+      throw std::bad_alloc();
+  }
+  FlakyKey &operator=(const FlakyKey &) = default;
+  bool operator==(const FlakyKey &other) const { return id == other.id; }
+};
+
+} // namespace
+
+template <> struct std::hash<FlakyKey> {
+  std::size_t operator()(const FlakyKey &key) const noexcept {
+    return std::hash<int>{}(key.id);
+  }
+};
+
+TEST_CASE("LRU: failed insertion leaves no orphan list node", "[lru]") {
+  LruCache<FlakyKey, int> cache(1);
+
+  // The list insert copies the key once, the index insert a second time.
+  FlakyKey::copiesUntilThrow = 2;
+  REQUIRE_THROWS_AS(cache.put(FlakyKey(1), 1), std::bad_alloc);
+  FlakyKey::copiesUntilThrow = 0;
+
+  cache.put(FlakyKey(2), 2);
+  cache.put(FlakyKey(3), 3);
+
+  int value = 0;
+  REQUIRE_FALSE(cache.get(FlakyKey(2), value));
+  REQUIRE(cache.get(FlakyKey(3), value));
+  REQUIRE(value == 3);
+}
+
+TEST_CASE("LRU-K: get accepts the same variable as key and output",
+          "[lruk][boundary]") {
+  LruKCache<std::string, std::string> cache(4, 8, 2);
+  cache.put("a", "b");
+
+  std::string key = "a";
+  REQUIRE(cache.get(key, key)); // second access admits "a"
+  REQUIRE(key == "b");
+
+  std::string value;
+  REQUIRE(cache.get("a", value));
+  REQUIRE(value == "b");
+  REQUIRE_FALSE(cache.get("b", value)); // "b" was never put
 }

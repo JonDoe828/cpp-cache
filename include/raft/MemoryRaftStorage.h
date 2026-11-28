@@ -6,6 +6,8 @@
 
 namespace cppcache::raft {
 
+// IRaftStorage that keeps the state in memory behind a mutex; nothing
+// survives a restart.
 class MemoryRaftStorage final : public IRaftStorage {
 public:
   PersistedRaftState load() const override;

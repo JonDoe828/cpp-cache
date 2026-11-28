@@ -8,13 +8,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cppcache::raft {
@@ -40,6 +41,9 @@ struct ReadResult {
   std::optional<std::string> value;
 };
 
+// Drives a RaftCore with one worker thread for elections and heartbeats, sends
+// RPCs through IRaftTransport and applies committed entries to the
+// KvStateMachine. submit() and read() run on the caller's thread.
 class RaftNode {
 public:
   RaftNode(NodeId id, std::vector<NodeId> peers,
@@ -84,7 +88,6 @@ private:
   std::shared_ptr<IRaftTransport> transport() const;
 
   NodeId id_;
-  std::vector<NodeId> peers_;
   RaftCore core_;
   std::unique_ptr<storage::KvStateMachine> stateMachine_;
   RaftNodeOptions options_;
@@ -101,9 +104,12 @@ private:
 
   std::mutex replicationMutex_;
   std::mutex applyMutex_;
-  std::unordered_set<LogIndex> pendingResults_;
-  std::unordered_map<LogIndex, storage::ApplyResult> applyResults_;
+  using SubmissionKey = std::pair<LogIndex, Term>;
+  // Registered under applyMutex_ before the entry can be applied. An empty
+  // result means the caller is still waiting for this (index, term).
+  std::map<SubmissionKey, std::optional<storage::ApplyResult>> pendingResults_;
   LogIndex appliedIndex_{0};
+  LogIndex lastSnapshotAttemptIndex_{0};
 
   std::mutex electionRandomMutex_;
   std::mt19937_64 electionRandom_;

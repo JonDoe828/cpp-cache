@@ -1,12 +1,12 @@
 #include "raft/FileRaftStorage.h"
 #include "raft/RaftNode.h"
+#include "raft/TcpEndpoint.h"
 #include "raft/TcpTransport.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
 
 #include <csignal>
 #include <cstddef>
-#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -20,17 +20,6 @@ namespace {
 volatile std::sig_atomic_t stopRequested = 0;
 
 void requestStop(int) { stopRequested = 1; }
-
-cppcache::raft::Endpoint parseEndpoint(const std::string &text) {
-  const auto separator = text.rfind(':');
-  if (separator == std::string::npos || separator == 0 ||
-      separator + 1 == text.size())
-    throw std::invalid_argument("endpoint must have host:port form");
-  const auto port = std::stoul(text.substr(separator + 1));
-  if (port == 0 || port > 65535)
-    throw std::invalid_argument("endpoint port is out of range");
-  return {text.substr(0, separator), static_cast<std::uint16_t>(port)};
-}
 
 struct Configuration {
   cppcache::raft::NodeId id{0};
@@ -51,14 +40,15 @@ Configuration parseArguments(int argc, char **argv) {
     if (option == "--id") {
       configuration.id = static_cast<cppcache::raft::NodeId>(std::stoul(value));
     } else if (option == "--listen") {
-      configuration.listen = parseEndpoint(value);
+      configuration.listen = cppcache::raft::parseEndpoint(value);
     } else if (option == "--peer") {
       const auto separator = value.find('=');
       if (separator == std::string::npos)
         throw std::invalid_argument("peer must have id=host:port form");
       const auto id = static_cast<cppcache::raft::NodeId>(
           std::stoul(value.substr(0, separator)));
-      configuration.peers[id] = parseEndpoint(value.substr(separator + 1));
+      configuration.peers[id] =
+          cppcache::raft::parseEndpoint(value.substr(separator + 1));
     } else if (option == "--data") {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
@@ -83,10 +73,8 @@ int main(int argc, char **argv) {
     const Configuration configuration = parseArguments(argc, argv);
     std::vector<cppcache::raft::NodeId> peerIds;
     peerIds.reserve(configuration.peers.size());
-    for (const auto &[id, endpoint] : configuration.peers) {
-      (void)endpoint;
+    for (const auto &[id, endpoint] : configuration.peers)
       peerIds.push_back(id);
-    }
 
     auto raftStorage = std::make_shared<cppcache::raft::FileRaftStorage>(
         configuration.dataPath);

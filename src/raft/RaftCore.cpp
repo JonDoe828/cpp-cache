@@ -44,6 +44,7 @@ RaftCore::RaftCore(NodeId id, std::vector<NodeId> peers,
 
 RequestVoteRequest RaftCore::startElection() {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   ++currentTerm_;
   role_ = Role::Candidate;
   leaderId_.reset();
@@ -61,6 +62,7 @@ RequestVoteRequest RaftCore::startElection() {
 RequestVoteResponse
 RaftCore::handleRequestVote(const RequestVoteRequest &request) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (request.term < currentTerm_)
     return {currentTerm_, false};
 
@@ -75,8 +77,8 @@ RaftCore::handleRequestVote(const RequestVoteRequest &request) {
   const bool canVote = !votedFor_ || *votedFor_ == request.candidateId;
   const bool grant = canVote && candidateIsCurrent;
   if (grant) {
-    persistentStateChanged = persistentStateChanged ||
-                             !votedFor_ || *votedFor_ != request.candidateId;
+    persistentStateChanged = persistentStateChanged || !votedFor_ ||
+                             *votedFor_ != request.candidateId;
     votedFor_ = request.candidateId;
     role_ = Role::Follower;
     leaderId_.reset();
@@ -88,6 +90,7 @@ RaftCore::handleRequestVote(const RequestVoteRequest &request) {
 
 bool RaftCore::recordVote(NodeId peer, const RequestVoteResponse &response) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (response.term > currentTerm_) {
     stepDownLocked(response.term, std::nullopt);
     persistLocked();
@@ -106,6 +109,7 @@ bool RaftCore::recordVote(NodeId peer, const RequestVoteResponse &response) {
 std::optional<AppendEntriesRequest>
 RaftCore::makeAppendEntries(NodeId peer) const {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (role_ != Role::Leader)
     return std::nullopt;
 
@@ -128,13 +132,15 @@ RaftCore::makeAppendEntries(NodeId peer) const {
     entries.push_back(entry);
     batchBytes += entryBytes;
   }
-  return AppendEntriesRequest{currentTerm_, id_, previous, termAt(previous),
+  return AppendEntriesRequest{currentTerm_,       id_,
+                              previous,           termAt(previous),
                               std::move(entries), commitIndex_};
 }
 
 AppendEntriesResponse
 RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (request.term < currentTerm_)
     return {currentTerm_, false, 0, lastLogIndexLocked() + 1};
 
@@ -157,7 +163,7 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
   if (termAt(request.previousLogIndex) != request.previousLogTerm) {
     const Term conflictTerm = termAt(request.previousLogIndex);
     LogIndex hint = request.previousLogIndex;
-    while (hint > snapshotIndex_ && termAt(hint - 1) == conflictTerm)
+    while (hint - snapshotIndex_ > 1 && termAt(hint - 1) == conflictTerm)
       --hint;
     if (persistentStateChanged)
       persistLocked();
@@ -200,6 +206,7 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
 void RaftCore::recordAppendEntriesResponse(
     NodeId peer, const AppendEntriesResponse &response) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (response.term > currentTerm_) {
     stepDownLocked(response.term, std::nullopt);
     persistLocked();
@@ -223,6 +230,7 @@ void RaftCore::recordAppendEntriesResponse(
 std::optional<InstallSnapshotRequest>
 RaftCore::makeInstallSnapshot(NodeId peer) const {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (role_ != Role::Leader)
     return std::nullopt;
   auto nextIt = nextIndex_.find(peer);
@@ -237,6 +245,7 @@ RaftCore::makeInstallSnapshot(NodeId peer) const {
 InstallSnapshotResponse
 RaftCore::handleInstallSnapshot(const InstallSnapshotRequest &request) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (request.term < currentTerm_)
     return {currentTerm_, false};
 
@@ -268,6 +277,7 @@ void RaftCore::recordInstallSnapshotResponse(
     NodeId peer, const InstallSnapshotResponse &response,
     LogIndex installedIndex) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (response.term > currentTerm_) {
     stepDownLocked(response.term, std::nullopt);
     persistLocked();
@@ -280,8 +290,9 @@ void RaftCore::recordInstallSnapshotResponse(
   }
 }
 
-std::optional<LogIndex> RaftCore::append(const storage::KvCommand &command) {
+std::optional<LogPosition> RaftCore::append(const storage::KvCommand &command) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (role_ != Role::Leader)
     return std::nullopt;
   log_.push_back({currentTerm_, command});
@@ -289,23 +300,28 @@ std::optional<LogIndex> RaftCore::append(const storage::KvCommand &command) {
   matchIndex_[id_] = index;
   advanceCommitIndexLocked();
   persistLocked();
-  return index;
+  return LogPosition{index, currentTerm_};
 }
 
 std::vector<CommittedEntry> RaftCore::takeCommitted() {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   std::vector<CommittedEntry> committed;
-  while (lastApplied_ < commitIndex_) {
-    ++lastApplied_;
-    if (lastApplied_ > snapshotIndex_)
-      committed.push_back({lastApplied_, log_[offsetOf(lastApplied_)].command});
+  LogIndex applied = lastApplied_;
+  while (applied < commitIndex_) {
+    ++applied;
+    if (applied > snapshotIndex_)
+      committed.push_back({applied, log_[offsetOf(applied)].term,
+                           log_[offsetOf(applied)].command});
   }
+  lastApplied_ = applied;
   return committed;
 }
 
 void RaftCore::compact(LogIndex lastIncludedIndex,
                        const std::string &snapshot) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (lastIncludedIndex <= snapshotIndex_)
     return;
   if (lastIncludedIndex > lastApplied_ ||
@@ -324,6 +340,7 @@ void RaftCore::compact(LogIndex lastIncludedIndex,
 
 void RaftCore::becomeFollower(Term term, std::optional<NodeId> leader) {
   std::lock_guard<std::mutex> lock(mutex_);
+  requireUsableLocked();
   if (term < currentTerm_)
     return;
   stepDownLocked(term, leader);
@@ -385,9 +402,32 @@ Term RaftCore::lastLogTermLocked() const {
   return log_.empty() ? snapshotTerm_ : log_.back().term;
 }
 
+// After a failed save the in-memory state may be ahead of disk, so the node
+// stops answering instead of acknowledging state that is not durable.
 void RaftCore::persistLocked() {
-  storage_->save({currentTerm_, votedFor_, snapshotIndex_, snapshotTerm_,
-                  snapshot_, commitIndex_, log_});
+  try {
+    storage_->save({currentTerm_, votedFor_, snapshotIndex_, snapshotTerm_,
+                    snapshot_, commitIndex_, log_});
+  } catch (...) {
+    halted_ = true;
+    throw;
+  }
+}
+
+void RaftCore::requireUsableLocked() const {
+  if (halted_)
+    throw std::runtime_error(
+        "raft node halted after a failure; restart the node");
+}
+
+void RaftCore::halt() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  halted_ = true;
+}
+
+bool RaftCore::hasCommittedCurrentTermEntry() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return role_ == Role::Leader && termAt(commitIndex_) == currentTerm_;
 }
 
 void RaftCore::stepDownLocked(Term term, std::optional<NodeId> leader) {
@@ -433,9 +473,9 @@ void RaftCore::advanceCommitIndexLocked() {
   }
 }
 
-bool RaftCore::hasMajority(std::size_t votes) const {
+bool RaftCore::hasMajority(std::size_t memberCount) const noexcept {
   const std::size_t clusterSize = peers_.size() + 1;
-  return votes >= clusterSize / 2 + 1;
+  return memberCount >= clusterSize / 2 + 1;
 }
 
 } // namespace cppcache::raft

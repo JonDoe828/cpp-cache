@@ -6,6 +6,7 @@
 
 namespace cppcache::storage {
 
+// IKvStore backed by a hash map, guarded by a reader-writer lock.
 class InMemoryKvStore final : public IKvStore {
 public:
   std::optional<std::string> get(const std::string &key) override;

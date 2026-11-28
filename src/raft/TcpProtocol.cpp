@@ -234,6 +234,10 @@ ClientWireRequest decodeClientRequest(std::string_view bytes) {
   ClientWireRequest request{reader.boolean(), readCommand(reader),
                             reader.u32()};
   reader.finish();
+  if (request.command.key.size() + request.command.value.size() +
+          request.command.clientId.size() >
+      kMaxCommandBytes)
+    throw std::runtime_error("client command exceeds size limit");
   if (request.timeoutMillis == 0 ||
       request.timeoutMillis > kMaxClientTimeoutMillis)
     throw std::runtime_error("invalid client timeout");

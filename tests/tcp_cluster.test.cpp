@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "../src/raft/TcpProtocol.h"
+#include "../src/raft/TcpSocket.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
 #include "raft/TcpKvClient.h"
@@ -8,11 +10,14 @@
 #include "storage/InMemoryKvStore.h"
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,32 +38,81 @@ using cppcache::raft::TcpTransport;
 using cppcache::storage::CachedKvStore;
 using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvStateMachine;
+namespace tcp = cppcache::raft::tcp;
 
 namespace {
 
-std::uint16_t availablePort() {
-  const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (socket < 0)
-    throw std::runtime_error("failed to create port probe socket");
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = 0;
-  if (::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address)) !=
-      0) {
-    ::close(socket);
-    throw std::runtime_error("failed to bind port probe socket");
+class LoopbackSocket {
+public:
+  LoopbackSocket() : socket_(::socket(AF_INET, SOCK_STREAM, 0)) {
+    if (socket_ < 0)
+      throw std::runtime_error("failed to create loopback socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(socket_, reinterpret_cast<sockaddr *>(&address),
+               sizeof(address)) != 0) {
+      ::close(socket_);
+      throw std::runtime_error("failed to bind loopback socket");
+    }
+    socklen_t size = sizeof(address);
+    if (::getsockname(socket_, reinterpret_cast<sockaddr *>(&address), &size) !=
+        0) {
+      ::close(socket_);
+      throw std::runtime_error("failed to inspect loopback socket");
+    }
+    port_ = ntohs(address.sin_port);
   }
-  socklen_t size = sizeof(address);
-  if (::getsockname(socket, reinterpret_cast<sockaddr *>(&address), &size) !=
-      0) {
-    ::close(socket);
-    throw std::runtime_error("failed to inspect port probe socket");
+
+  ~LoopbackSocket() { ::close(socket_); }
+  LoopbackSocket(const LoopbackSocket &) = delete;
+  LoopbackSocket &operator=(const LoopbackSocket &) = delete;
+
+  int get() const { return socket_; }
+  std::uint16_t port() const { return port_; }
+
+private:
+  int socket_;
+  std::uint16_t port_;
+};
+
+std::uint16_t availablePort() { return LoopbackSocket{}.port(); }
+
+class PausedReplication final : public cppcache::raft::IRaftTransport {
+public:
+  std::optional<cppcache::raft::RequestVoteResponse>
+  requestVote(NodeId,
+              const cppcache::raft::RequestVoteRequest &request) override {
+    return cppcache::raft::RequestVoteResponse{request.term, true};
   }
-  const std::uint16_t port = ntohs(address.sin_port);
-  ::close(socket);
-  return port;
-}
+
+  std::optional<cppcache::raft::AppendEntriesResponse>
+  appendEntries(NodeId,
+                const cppcache::raft::AppendEntriesRequest &request) override {
+    for (const auto &entry : request.entries) {
+      if (entry.command.key == "first") {
+        releaseSignal_.wait_for(6s);
+        break;
+      }
+    }
+    const auto match = request.previousLogIndex + request.entries.size();
+    return cppcache::raft::AppendEntriesResponse{request.term, true, match,
+                                                 match + 1};
+  }
+
+  std::optional<cppcache::raft::InstallSnapshotResponse>
+  installSnapshot(NodeId,
+                  const cppcache::raft::InstallSnapshotRequest &) override {
+    return std::nullopt;
+  }
+
+  void release() { release_.set_value(); }
+
+private:
+  std::promise<void> release_;
+  std::shared_future<void> releaseSignal_{release_.get_future()};
+};
 
 bool waitUntil(const std::function<bool()> &condition,
                std::chrono::milliseconds timeout = 4s) {
@@ -103,25 +157,17 @@ public:
       transports[id]->attach(nodes[id].get());
       nodes[id]->setTransport(transports[id]);
     }
-    for (auto &[id, transport] : transports) {
-      (void)id;
+    for (auto &[id, transport] : transports)
       transport->start();
-    }
-    for (auto &[id, node] : nodes) {
-      (void)id;
+    for (auto &[id, node] : nodes)
       node->start();
-    }
   }
 
   ~TcpCluster() {
-    for (auto &[id, node] : nodes) {
-      (void)id;
+    for (auto &[id, node] : nodes)
       node->stop();
-    }
-    for (auto &[id, transport] : transports) {
-      (void)id;
+    for (auto &[id, transport] : transports)
       transport->stop();
-    }
   }
 
   std::optional<NodeId> leader(std::optional<NodeId> excluded = std::nullopt) {
@@ -147,6 +193,101 @@ public:
 };
 
 } // namespace
+
+TEST_CASE("TCP queue bounds requests and discards expired writes",
+          "[raft][tcp][integration]") {
+  const Endpoint endpoint{"127.0.0.1", availablePort()};
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  auto replication = std::make_shared<PausedReplication>();
+  RaftNodeOptions options;
+  options.electionTimeout = 25ms;
+  options.heartbeatInterval = 10s;
+  RaftNode node(
+      1, {2}, storage,
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  TcpTransport receiver(1, endpoint, {});
+  receiver.attach(&node);
+  node.setTransport(replication);
+  receiver.start();
+  node.start();
+  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }));
+
+  const auto beginWrite = [&](std::string key) {
+    return std::async(std::launch::async, [&, key = std::move(key)] {
+      TcpKvClient client({endpoint}, 5s);
+      return client.put(key, "value", key, 1).status;
+    });
+  };
+  auto first = beginWrite("first");
+  REQUIRE(waitUntil([&] { return storage->load().log.size() >= 2; }));
+  auto second = beginWrite("second");
+  REQUIRE(waitUntil([&] { return storage->load().log.size() >= 3; }));
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(endpoint.port);
+  const auto payload = tcp::encode(tcp::ClientWireRequest{
+      false,
+      {cppcache::storage::KvOperation::Put, "expired", "value", "late", 1},
+      200});
+  std::vector<std::unique_ptr<LoopbackSocket>> waiting;
+  std::vector<pollfd> pending;
+  // Both client workers are occupied. The seventeenth waiting request must
+  // be refused while the buffered writes wait for their deadlines.
+  for (int request = 0; request < 17; ++request) {
+    auto socket = std::make_unique<LoopbackSocket>();
+    REQUIRE(::connect(socket->get(), reinterpret_cast<sockaddr *>(&address),
+                      sizeof(address)) == 0);
+    REQUIRE(tcp::sendFrame(socket->get(), tcp::kClientRequest, payload,
+                           tcp::Deadline::clock::now() + 1s));
+    pending.push_back({socket->get(), POLLIN, 0});
+    waiting.push_back(std::move(socket));
+  }
+  CHECK(::poll(pending.data(), pending.size(), 500) > 0);
+  std::this_thread::sleep_for(250ms);
+  replication->release();
+
+  CHECK(first.get() == ClientStatus::Committed);
+  CHECK(second.get() == ClientStatus::Committed);
+  const auto deadline = tcp::Deadline::clock::now() + 2s;
+  for (const auto &socket : waiting)
+    CHECK_FALSE(tcp::receiveFrame(socket->get(), deadline));
+  CHECK_FALSE(node.localRead("expired"));
+}
+
+TEST_CASE("TCP can carry a snapshot at the persistent payload limit",
+          "[raft][tcp][snapshot]") {
+  struct SocketPair {
+    int fds[2]{-1, -1};
+    ~SocketPair() {
+      for (int fd : fds) {
+        if (fd >= 0)
+          ::close(fd);
+      }
+    }
+  } sockets;
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets.fds) == 0);
+
+  const auto payload = tcp::encode(cppcache::raft::InstallSnapshotRequest{
+      1, 1, 1, 1, std::string(cppcache::raft::kMaxSnapshotBytes, 's')});
+  const auto deadline = tcp::Deadline::clock::now() + 5s;
+  CHECK_FALSE(
+      tcp::sendFrame(sockets.fds[0], tcp::kClientRequest, payload, deadline));
+  auto receiver = std::async(std::launch::async, [&] {
+    return tcp::receiveFrame(sockets.fds[1], deadline);
+  });
+  const bool sent =
+      tcp::sendFrame(sockets.fds[0], tcp::kInstallSnapshot, payload, deadline);
+  ::shutdown(sockets.fds[0], SHUT_WR);
+  auto received = receiver.get();
+  REQUIRE(sent);
+  REQUIRE(received);
+  CHECK(received->first == tcp::kInstallSnapshot);
+  const bool payloadMatches = received->second == payload;
+  CHECK(payloadMatches);
+}
 
 TEST_CASE("TCP Raft cluster serves replicated KV operations",
           "[raft][tcp][integration]") {
@@ -184,4 +325,57 @@ TEST_CASE("TCP client finds the replacement leader after node failure",
   REQUIRE(client.put("key", "after", "tcp-client", 2).status ==
           ClientStatus::Committed);
   REQUIRE(client.get("key").value == "after");
+}
+
+TEST_CASE("TCP client retries until a replacement leader is elected",
+          "[raft][tcp][integration]") {
+  TcpCluster cluster;
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  TcpKvClient client(cluster.serverEndpoints(), 3s);
+  REQUIRE(client.put("key", "before", "tcp-client", 1).status ==
+          ClientStatus::Committed);
+
+  const NodeId oldLeader = *cluster.leader();
+  cluster.stopNode(oldLeader);
+
+  // No wait for a new leader: the client itself must retry through the
+  // election.
+  REQUIRE(client.put("key", "after", "tcp-client", 2).status ==
+          ClientStatus::Committed);
+  REQUIRE(client.get("key").value == "after");
+}
+
+TEST_CASE("TCP client shares a deadline across silent endpoints",
+          "[raft][tcp][integration]") {
+  const std::array<LoopbackSocket, 3> listeners;
+  std::vector<Endpoint> endpoints;
+  for (const auto &listener : listeners) {
+    // Connections complete, but leave them unanswered in the listen backlog.
+    REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);
+    endpoints.push_back({"127.0.0.1", listener.port()});
+  }
+  TcpKvClient client(endpoints, 200ms);
+
+  const auto start = std::chrono::steady_clock::now();
+  SECTION("read") { CHECK(client.get("key").status == ClientStatus::Timeout); }
+  SECTION("write") {
+    CHECK(client.put("key", "value", "tcp-client", 1).status ==
+          ClientStatus::Timeout);
+  }
+  // Allow for scheduling delay. The old per-server timeout totals 900ms.
+  CHECK(std::chrono::steady_clock::now() - start < 600ms);
+}
+
+TEST_CASE("TCP client tries a later leader after a silent endpoint",
+          "[raft][tcp][integration]") {
+  TcpCluster cluster;
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  const LoopbackSocket listener;
+  REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);
+  TcpKvClient client(
+      {{"127.0.0.1", listener.port()}, cluster.endpoints.at(*cluster.leader())},
+      1s);
+
+  CHECK(client.put("key", "value", "tcp-client", 1).status ==
+        ClientStatus::Committed);
 }

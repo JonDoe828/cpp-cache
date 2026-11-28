@@ -12,6 +12,9 @@
 
 namespace cppcache::raft {
 
+// Raft protocol state machine with no threads, timers or network. All state is
+// guarded by one mutex, and persistent state is saved through IRaftStorage
+// before a call returns.
 class RaftCore {
 public:
   // Upper bounds for one AppendEntries request, so a lagging follower is
@@ -41,14 +44,22 @@ public:
                                      const InstallSnapshotResponse &response,
                                      LogIndex installedIndex);
 
-  std::optional<LogIndex> append(const storage::KvCommand &command);
+  std::optional<LogPosition> append(const storage::KvCommand &command);
   std::vector<CommittedEntry> takeCommitted();
   void compact(LogIndex lastIncludedIndex, const std::string &snapshot);
+
+  // Fail-stop: every later call throws until the node is restarted.
+  void halt();
+  bool hasCommittedCurrentTermEntry() const;
 
   void becomeFollower(Term term, std::optional<NodeId> leader = std::nullopt);
   Role role() const;
   Term currentTerm() const;
   std::optional<NodeId> leaderId() const;
+  // Static membership, normalized during construction.
+  const std::vector<NodeId> &peers() const noexcept { return peers_; }
+  // memberCount counts distinct members, including this node when applicable.
+  bool hasMajority(std::size_t memberCount) const noexcept;
   LogIndex commitIndex() const;
   LogIndex lastLogIndex() const;
   LogIndex snapshotIndex() const;
@@ -60,10 +71,10 @@ private:
   LogIndex lastLogIndexLocked() const;
   Term lastLogTermLocked() const;
   void persistLocked();
+  void requireUsableLocked() const;
   void stepDownLocked(Term term, std::optional<NodeId> leader);
   void becomeLeaderLocked();
   void advanceCommitIndexLocked();
-  bool hasMajority(std::size_t votes) const;
 
   NodeId id_;
   std::vector<NodeId> peers_;
@@ -80,6 +91,7 @@ private:
   std::string snapshot_;
   LogIndex commitIndex_{0};
   LogIndex lastApplied_{0};
+  bool halted_{false};
 
   std::unordered_set<NodeId> votes_;
   std::unordered_map<NodeId, LogIndex> nextIndex_;

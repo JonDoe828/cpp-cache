@@ -11,7 +11,6 @@ namespace cppcache::storage {
 namespace {
 
 constexpr std::uint64_t kMaxFieldSize = 64 * 1024 * 1024;
-constexpr std::uint64_t kMaxEntries = 1'000'000;
 
 class Writer {
 public:
@@ -48,8 +47,7 @@ public:
     Unsigned value{};
     for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
       value = static_cast<Unsigned>(
-          (value << 8) |
-          static_cast<unsigned char>(bytes_[position_++]));
+          (value << 8) | static_cast<unsigned char>(bytes_[position_++]));
     }
     return static_cast<T>(value);
   }
@@ -95,6 +93,18 @@ KvCommand readCommand(Reader &reader) {
           reader.string(), reader.number<std::uint64_t>()};
 }
 
+template <typename Map> auto entriesSortedByKey(const Map &map) {
+  std::vector<const typename Map::value_type *> entries;
+  entries.reserve(map.size());
+  for (const auto &entry : map)
+    entries.push_back(&entry);
+  std::sort(entries.begin(), entries.end(),
+            [](const auto *left, const auto *right) {
+              return left->first < right->first;
+            });
+  return entries;
+}
+
 } // namespace
 
 std::string encodeCommand(const KvCommand &command) {
@@ -113,30 +123,17 @@ KvCommand decodeCommand(std::string_view bytes) {
 std::string encodeSnapshot(const KvSnapshot &snapshot) {
   Writer writer;
 
-  std::vector<std::string> keys;
-  keys.reserve(snapshot.entries.size());
-  for (const auto &[key, value] : snapshot.entries) {
-    (void)value;
-    keys.push_back(key);
-  }
-  std::sort(keys.begin(), keys.end());
-  writer.number(static_cast<std::uint64_t>(keys.size()));
-  for (const auto &key : keys) {
+  writer.number(static_cast<std::uint64_t>(snapshot.entries.size()));
+  for (const auto *entry : entriesSortedByKey(snapshot.entries)) {
+    const auto &[key, value] = *entry;
     writer.string(key);
-    writer.string(snapshot.entries.at(key));
+    writer.string(value);
   }
 
-  keys.clear();
-  keys.reserve(snapshot.clients.size());
-  for (const auto &[client, record] : snapshot.clients) {
-    (void)record;
-    keys.push_back(client);
-  }
-  std::sort(keys.begin(), keys.end());
-  writer.number(static_cast<std::uint64_t>(keys.size()));
-  for (const auto &client : keys) {
+  writer.number(static_cast<std::uint64_t>(snapshot.clients.size()));
+  for (const auto *entry : entriesSortedByKey(snapshot.clients)) {
+    const auto &[client, record] = *entry;
     writer.string(client);
-    const auto &record = snapshot.clients.at(client);
     writer.number(record.requestId);
     writer.number(record.applySequence);
   }
@@ -148,8 +145,6 @@ KvSnapshot decodeSnapshot(std::string_view bytes) {
   Reader reader(bytes);
   KvSnapshot snapshot;
   const auto entryCount = reader.number<std::uint64_t>();
-  if (entryCount > kMaxEntries)
-    throw std::runtime_error("KV snapshot has too many entries");
   for (std::uint64_t index = 0; index < entryCount; ++index) {
     std::string key = reader.string();
     std::string value = reader.string();

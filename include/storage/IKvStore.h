@@ -7,6 +7,8 @@
 
 namespace cppcache::storage {
 
+// String key-value store interface used as the backend of the Raft state
+// machine.
 class IKvStore {
 public:
   using Entries = std::unordered_map<std::string, std::string>;

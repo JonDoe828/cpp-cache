@@ -38,8 +38,8 @@ template <typename T> T readNumber(std::istream &input) {
     const int next = input.get();
     if (next == std::char_traits<char>::eof())
       throw std::runtime_error("truncated raft state");
-    value = static_cast<Unsigned>(
-        (value << 8) | static_cast<unsigned char>(next));
+    value =
+        static_cast<Unsigned>((value << 8) | static_cast<unsigned char>(next));
   }
   return static_cast<T>(value);
 }
@@ -51,9 +51,10 @@ void writeString(std::ostream &output, const std::string &value) {
     throw std::runtime_error("failed to write raft state string");
 }
 
-std::string readString(std::istream &input) {
+std::string readString(std::istream &input,
+                       std::uint64_t limit = kMaxStringSize) {
   const auto size = readNumber<std::uint64_t>(input);
-  if (size > kMaxStringSize)
+  if (size > limit)
     throw std::runtime_error("raft state string exceeds size limit");
   std::string value(static_cast<std::size_t>(size), '\0');
   input.read(value.data(), static_cast<std::streamsize>(value.size()));
@@ -77,6 +78,22 @@ storage::KvCommand readCommand(std::istream &input) {
   return {static_cast<storage::KvOperation>(operation), readString(input),
           readString(input), readString(input),
           readNumber<std::uint64_t>(input)};
+}
+
+// Rejects state that load() would refuse, so save() never writes a file the
+// node cannot read back.
+void validateForSave(const PersistedRaftState &state) {
+  if (state.snapshot.size() > kMaxSnapshotBytes)
+    throw std::runtime_error("raft snapshot exceeds size limit");
+  if (state.log.size() > kMaxLogEntries)
+    throw std::runtime_error("raft log exceeds entry limit");
+  for (const auto &entry : state.log) {
+    const auto &command = entry.command;
+    if (command.key.size() > kMaxStringSize ||
+        command.value.size() > kMaxStringSize ||
+        command.clientId.size() > kMaxStringSize)
+      throw std::runtime_error("raft command exceeds size limit");
+  }
 }
 
 } // namespace
@@ -108,7 +125,7 @@ PersistedRaftState FileRaftStorage::load() const {
     state.votedFor = readNumber<NodeId>(input);
   state.snapshotIndex = readNumber<LogIndex>(input);
   state.snapshotTerm = readNumber<Term>(input);
-  state.snapshot = readString(input);
+  state.snapshot = readString(input, kMaxSnapshotBytes);
   state.commitIndex = readNumber<LogIndex>(input);
 
   const auto entryCount = readNumber<std::uint64_t>(input);
@@ -121,6 +138,7 @@ PersistedRaftState FileRaftStorage::load() const {
 }
 
 void FileRaftStorage::save(const PersistedRaftState &state) {
+  validateForSave(state);
   std::lock_guard<std::mutex> lock(mutex_);
   if (!path_.parent_path().empty())
     std::filesystem::create_directories(path_.parent_path());

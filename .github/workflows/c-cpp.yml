@@ -35,3 +35,18 @@ jobs:
       run: >-
         setarch "$(uname -m)" -R
         ctest --test-dir build-tsan --output-on-failure
+
+  address-sanitizer:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Configure
+      run: >-
+        cmake -S . -B build-asan
+        -DCMAKE_BUILD_TYPE=Debug
+        -DCPP_CACHE_ENABLE_ASAN=ON
+    - name: Build
+      run: cmake --build build-asan --parallel 2
+    - name: Test
+      run: ctest --test-dir build-asan --output-on-failure

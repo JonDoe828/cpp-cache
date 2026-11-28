@@ -1,8 +1,10 @@
+#include "raft/TcpEndpoint.h"
 #include "raft/TcpKvClient.h"
 
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -12,23 +14,13 @@
 
 namespace {
 
-cppcache::raft::Endpoint parseEndpoint(const std::string &text) {
-  const auto separator = text.rfind(':');
-  if (separator == std::string::npos || separator == 0 ||
-      separator + 1 == text.size())
-    throw std::invalid_argument("endpoint must have host:port form");
-  const auto port = std::stoul(text.substr(separator + 1));
-  if (port == 0 || port > 65535)
-    throw std::invalid_argument("endpoint port is out of range");
-  return {text.substr(0, separator), static_cast<std::uint16_t>(port)};
-}
-
 std::vector<cppcache::raft::Endpoint> parseServers(const std::string &text) {
   std::vector<cppcache::raft::Endpoint> servers;
   std::size_t begin = 0;
   while (begin < text.size()) {
     const auto end = text.find(',', begin);
-    servers.push_back(parseEndpoint(text.substr(begin, end - begin)));
+    servers.push_back(
+        cppcache::raft::parseEndpoint(text.substr(begin, end - begin)));
     if (end == std::string::npos)
       break;
     begin = end + 1;
@@ -64,7 +56,10 @@ int main(int argc, char **argv) {
     return 2;
   }
   try {
-    cppcache::raft::TcpKvClient client(parseServers(argv[1]));
+    // Leaves room for a leader election (300-600 ms per round with the node's
+    // default timeouts) before the client gives up.
+    cppcache::raft::TcpKvClient client(parseServers(argv[1]),
+                                       std::chrono::seconds(3));
     const std::string operation = argv[2];
     const std::string key = argv[3];
     if (operation == "get") {
@@ -93,10 +88,8 @@ int main(int argc, char **argv) {
     }
     if (result.status != cppcache::raft::ClientStatus::Committed)
       return 1;
-    if (!result.result || !result.result->applied) {
-      std::cerr << "write was not applied\n";
-      return 1;
-    }
+    // Every run uses a fresh client id, so a duplicate (applied == false)
+    // can only be this request retried after a lost response: it took effect.
     std::cout << "OK\n";
     return 0;
   } catch (const std::exception &error) {

@@ -78,21 +78,15 @@ public:
       transport_->registerNode(id, nodes_[id].get());
     }
 
-    for (auto &[id, node] : nodes_) {
-      (void)id;
+    for (auto &[id, node] : nodes_)
       node->start();
-    }
   }
 
   ~ThreeNodeCluster() {
-    for (auto &[id, node] : nodes_) {
-      (void)id;
+    for (auto &[id, node] : nodes_)
       node->stop();
-    }
-    for (const auto &[id, node] : nodes_) {
-      (void)node;
+    for (const auto &[id, node] : nodes_)
       transport_->unregisterNode(id);
-    }
   }
 
   ThreeNodeCluster(const ThreeNodeCluster &) = delete;

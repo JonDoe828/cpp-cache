@@ -29,7 +29,6 @@ void InProcessTransport::reconnect(NodeId first, NodeId second) {
 void InProcessTransport::isolate(NodeId id) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto &[peer, node] : nodes_) {
-    (void)node;
     if (peer != id)
       disconnected_.insert(link(id, peer));
   }
@@ -51,7 +50,12 @@ InProcessTransport::requestVote(NodeId target,
   RaftNode *node = resolve(request.candidateId, target);
   if (!node)
     return std::nullopt;
-  return node->handleRequestVote(request);
+  // A failing peer looks unreachable, as over the TCP transport.
+  try {
+    return node->handleRequestVote(request);
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 std::optional<AppendEntriesResponse>
@@ -60,7 +64,11 @@ InProcessTransport::appendEntries(NodeId target,
   RaftNode *node = resolve(request.leaderId, target);
   if (!node)
     return std::nullopt;
-  return node->handleAppendEntries(request);
+  try {
+    return node->handleAppendEntries(request);
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 std::optional<InstallSnapshotResponse>
@@ -69,7 +77,11 @@ InProcessTransport::installSnapshot(NodeId target,
   RaftNode *node = resolve(request.leaderId, target);
   if (!node)
     return std::nullopt;
-  return node->handleInstallSnapshot(request);
+  try {
+    return node->handleInstallSnapshot(request);
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 InProcessTransport::Link InProcessTransport::link(NodeId first, NodeId second) {

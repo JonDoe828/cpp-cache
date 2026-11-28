@@ -33,6 +33,24 @@ if(CPP_CACHE_ENABLE_TSAN)
   target_link_options(cache_lib INTERFACE -fsanitize=thread)
 endif()
 
+option(CPP_CACHE_ENABLE_ASAN
+  "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(CPP_CACHE_ENABLE_ASAN)
+  if(CPP_CACHE_ENABLE_TSAN)
+    message(FATAL_ERROR
+      "CPP_CACHE_ENABLE_ASAN and CPP_CACHE_ENABLE_TSAN cannot be combined")
+  endif()
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR "CPP_CACHE_ENABLE_ASAN requires GCC or Clang")
+  endif()
+  target_compile_options(cache_lib INTERFACE
+    -fsanitize=address,undefined
+    -fno-sanitize-recover=undefined
+    -fno-omit-frame-pointer
+  )
+  target_link_options(cache_lib INTERFACE -fsanitize=address,undefined)
+endif()
+
 add_library(storage_lib STATIC
   src/storage/CachedKvStore.cpp
   src/storage/InMemoryKvStore.cpp
@@ -107,6 +125,10 @@ if(BUILD_TESTING)
 
   function(add_cpp_cache_test test_target test_source project_library)
     add_executable(${test_target} ${test_source})
+    if(NOT CATCH_CONFIG_COUNTER AND NOT CATCH_CONFIG_NO_COUNTER)
+      # Use line numbers for test names under Clang's pedantic checks.
+      target_compile_definitions(${test_target} PRIVATE CATCH_CONFIG_NO_COUNTER)
+    endif()
     target_link_libraries(${test_target} PRIVATE
       ${project_library}
       Catch2::Catch2WithMain

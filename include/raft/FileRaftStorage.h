@@ -7,6 +7,9 @@
 
 namespace cppcache::raft {
 
+// IRaftStorage backed by a single file. save() writes a temporary file, fsyncs
+// it, renames it over the target and fsyncs the directory; calls are
+// serialized by a mutex.
 class FileRaftStorage final : public IRaftStorage {
 public:
   explicit FileRaftStorage(std::filesystem::path path);

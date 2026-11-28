@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -42,11 +43,18 @@ TEST_CASE("ARC: ghost hits adapt without exceeding capacity", "[arc]") {
   std::string value;
 
   cache.put(1, "one");
+  REQUIRE(cache.get(1, value));
   cache.put(2, "two");
   cache.put(3, "three");
+  REQUIRE_FALSE(cache.get(2, value));
+
+  // A B1 hit replaces the frequent entry and records it in B2.
+  cache.put(2, "two-new");
   REQUIRE_FALSE(cache.get(1, value));
 
+  // A B2 hit favors frequent entries and replaces the remaining T1 entry.
   cache.put(1, "one-new");
+  REQUIRE_FALSE(cache.get(3, value));
   REQUIRE(cache.get(1, value));
   REQUIRE(value == "one-new");
   REQUIRE(cache.size() == 2);
@@ -101,4 +109,107 @@ TEST_CASE("ARC: concurrent reads and writes preserve capacity",
   third.join();
 
   REQUIRE(cache.size() <= 32);
+}
+
+namespace {
+
+// Key whose copy constructor throws on the Nth copy after being armed.
+struct FlakyKey {
+  int id{0};
+  static inline int copiesUntilThrow = 0; // 0 = never throw
+
+  FlakyKey() = default;
+  explicit FlakyKey(int value) : id(value) {}
+  FlakyKey(const FlakyKey &other) : id(other.id) {
+    if (copiesUntilThrow > 0 && --copiesUntilThrow == 0)
+      throw std::bad_alloc();
+  }
+  FlakyKey &operator=(const FlakyKey &) = default;
+  bool operator==(const FlakyKey &other) const { return id == other.id; }
+};
+
+struct RejectingValue {
+  int number{0};
+
+  RejectingValue() = default;
+  explicit RejectingValue(int value) : number(value) {}
+  RejectingValue(const RejectingValue &) = default;
+  RejectingValue &operator=(const RejectingValue &other) {
+    if (other.number < 0)
+      throw std::bad_alloc();
+    number = other.number;
+    return *this;
+  }
+};
+
+} // namespace
+
+template <> struct std::hash<FlakyKey> {
+  std::size_t operator()(const FlakyKey &key) const noexcept {
+    return std::hash<int>{}(key.id);
+  }
+};
+
+TEST_CASE("ARC: failed value insertion leaves no resident entry", "[arc]") {
+  ArcCache<int, RejectingValue> cache(1);
+  REQUIRE_THROWS_AS(cache.put(1, RejectingValue(-1)), std::bad_alloc);
+
+  RejectingValue value;
+  REQUIRE_FALSE(cache.get(1, value));
+  REQUIRE(cache.size() == 0);
+
+  cache.put(1, RejectingValue(10));
+  REQUIRE(cache.get(1, value));
+  REQUIRE(value.number == 10);
+  REQUIRE(cache.size() == 1);
+}
+
+TEST_CASE("ARC: moving a T2 key to the front survives a throwing key copy",
+          "[arc]") {
+  ArcCache<FlakyKey, int> cache(4);
+  cache.put(FlakyKey(1), 1);
+  cache.put(FlakyKey(2), 2);
+
+  int value = 0;
+  REQUIRE(cache.get(FlakyKey(1), value)); // key 1 moves to T2
+
+  FlakyKey::copiesUntilThrow = 1;
+  REQUIRE_NOTHROW(cache.get(FlakyKey(1), value));
+  FlakyKey::copiesUntilThrow = 0;
+
+  REQUIRE(cache.get(FlakyKey(1), value));
+  REQUIRE(value == 1);
+}
+
+TEST_CASE("ARC: promotion to T2 keeps the entry when a key copy throws",
+          "[arc]") {
+  ArcCache<FlakyKey, int> cache(4);
+  cache.put(FlakyKey(1), 1);
+
+  int value = 0;
+  FlakyKey::copiesUntilThrow = 1;
+  try {
+    (void)cache.get(FlakyKey(1), value);
+  } catch (const std::bad_alloc &) {
+  }
+  FlakyKey::copiesUntilThrow = 0;
+
+  REQUIRE(cache.get(FlakyKey(1), value));
+  REQUIRE(value == 1);
+  REQUIRE(cache.get(FlakyKey(1), value));
+}
+
+TEST_CASE("ARC: get accepts the same variable as key and output",
+          "[arc][boundary]") {
+  ArcCache<std::string, std::string> cache(4);
+  cache.put("a", "b");
+
+  std::string key = "a";
+  REQUIRE(cache.get(key, key));
+  REQUIRE(key == "b");
+
+  std::string value;
+  REQUIRE(cache.get("a", value));
+  REQUIRE(value == "b");
+  REQUIRE_FALSE(cache.get("b", value));
 }

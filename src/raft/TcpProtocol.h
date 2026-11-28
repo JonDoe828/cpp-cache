@@ -10,6 +10,12 @@
 namespace cppcache::raft::tcp {
 
 inline constexpr std::uint32_t kMaxFrameSize = 64 * 1024 * 1024;
+// Type (1), term (8), leader id (4), included index and term (16), and
+// the snapshot length prefix (4) sit outside the stored snapshot bytes.
+inline constexpr std::uint32_t kMaxInstallSnapshotFrameSize =
+    static_cast<std::uint32_t>(kMaxSnapshotBytes) + 33;
+// Leaves room for the AppendEntries envelope around a single command.
+inline constexpr std::uint32_t kMaxCommandBytes = kMaxFrameSize - 1024;
 inline constexpr std::uint32_t kMaxClientTimeoutMillis = 10'000;
 
 inline constexpr std::uint8_t kRequestVote = 1;
@@ -20,6 +26,11 @@ inline constexpr std::uint8_t kInstallSnapshot = 5;
 inline constexpr std::uint8_t kInstallSnapshotResponse = 6;
 inline constexpr std::uint8_t kClientRequest = 10;
 inline constexpr std::uint8_t kClientResponse = 11;
+
+inline constexpr std::uint32_t frameSizeLimit(std::uint8_t type) {
+  return type == kInstallSnapshot ? kMaxInstallSnapshotFrameSize
+                                  : kMaxFrameSize;
+}
 
 struct ClientWireRequest {
   bool read{false};

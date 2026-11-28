@@ -11,6 +11,10 @@
 
 namespace cppcache::cache {
 
+// Adaptive replacement cache. Resident entries live in T1 (seen once recently)
+// or T2 (seen at least twice); B1/B2 are ghost lists of keys recently evicted
+// from T1/T2 whose hits shift the T1 target size. get and put are O(1). One
+// mutex guards each instance.
 template <typename Key, typename Value>
 class ArcCache : public ICachePolicy<Key, Value> {
 public:
@@ -41,7 +45,7 @@ public:
     auto t2It = t2Positions_.find(key);
     if (t2It != t2Positions_.end()) {
       values_[key] = value;
-      moveToFront(t2_, key, t2It);
+      moveToFront(t2_, t2It);
       return;
     }
 
@@ -51,7 +55,9 @@ public:
           std::max<std::size_t>(1, b2_.size() / b1_.size());
       targetT1Size_ = std::min(capacity_, targetT1Size_ + delta);
       replace(key);
-      eraseFromList(b1_, b1Positions_, b1It);
+      // replace() can add a ghost to B1 and rehash its map, which invalidates
+      // b1It, so the key is looked up again.
+      eraseFromList(b1_, b1Positions_, b1Positions_.find(key));
       addResidentToFront(t2_, t2Positions_, key, value);
       return;
     }
@@ -62,7 +68,8 @@ public:
           std::max<std::size_t>(1, b1_.size() / b2_.size());
       targetT1Size_ = delta >= targetT1Size_ ? 0 : targetT1Size_ - delta;
       replace(key);
-      eraseFromList(b2_, b2Positions_, b2It);
+      // Same as above: replace() can rehash the B2 map.
+      eraseFromList(b2_, b2Positions_, b2Positions_.find(key));
       addResidentToFront(t2_, t2Positions_, key, value);
       return;
     }
@@ -78,9 +85,11 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto t1It = t1Positions_.find(key);
+    // The output is assigned last in both branches: `value` may be the same
+    // object as `key`.
     if (t1It != t1Positions_.end()) {
-      value = values_.at(key);
       promoteToT2(key, t1It);
+      value = values_.at(key);
       return true;
     }
 
@@ -88,8 +97,8 @@ public:
     if (t2It == t2Positions_.end())
       return false;
 
+    moveToFront(t2_, t2It);
     value = values_.at(key);
-    moveToFront(t2_, key, t2It);
     return true;
   }
 
@@ -99,6 +108,7 @@ public:
     return value;
   }
 
+  // Number of resident entries (ghost keys are not counted).
   std::size_t size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return values_.size();
@@ -115,29 +125,34 @@ private:
     positions.erase(positionIt);
   }
 
-  static void moveToFront(KeyList &list, const Key &key,
-                          PositionIterator positionIt) {
-    list.erase(positionIt->second);
-    list.push_front(key);
-    positionIt->second = list.begin();
+  // Splicing moves the existing node: no allocation, no key copy, and the
+  // stored iterator stays valid.
+  static void moveToFront(KeyList &list, PositionIterator positionIt) {
+    list.splice(list.begin(), list, positionIt->second);
   }
 
+  // Records the node in T2's index first (may throw, nothing changed yet),
+  // then moves the node itself from T1 to the front of T2.
   void promoteToT2(const Key &key, PositionIterator t1It) {
-    eraseFromList(t1_, t1Positions_, t1It);
-    t2_.push_front(key);
-    t2Positions_[key] = t2_.begin();
+    const auto node = t1It->second;
+    t2Positions_[key] = node;
+    t1Positions_.erase(t1It);
+    t2_.splice(t2_.begin(), t1_, node);
   }
 
   void addResidentToFront(KeyList &list, PositionMap &positions, const Key &key,
                           const Value &value) {
-    list.push_front(key);
-    positions[key] = list.begin();
-    values_[key] = value;
-  }
-
-  void addGhostToFront(KeyList &list, PositionMap &positions, const Key &key) {
-    list.push_front(key);
-    positions[key] = list.begin();
+    KeyList pending;
+    pending.push_front(key);
+    auto valueIt = values_.try_emplace(key).first;
+    try {
+      valueIt->second = value;
+      positions.emplace(key, pending.begin());
+    } catch (...) {
+      values_.erase(valueIt);
+      throw;
+    }
+    list.splice(list.begin(), pending);
   }
 
   static void removeLeastRecent(KeyList &list, PositionMap &positions) {
@@ -147,20 +162,17 @@ private:
     list.pop_back();
   }
 
-  void evictT1ToB1() {
-    const Key key = t1_.back();
-    t1Positions_.erase(key);
-    t1_.pop_back();
-    values_.erase(key);
-    addGhostToFront(b1_, b1Positions_, key);
-  }
-
-  void evictT2ToB2() {
-    const Key key = t2_.back();
-    t2Positions_.erase(key);
-    t2_.pop_back();
-    values_.erase(key);
-    addGhostToFront(b2_, b2Positions_, key);
+  void evictToGhost(KeyList &resident, PositionMap &residentPositions,
+                    KeyList &ghost, PositionMap &ghostPositions) {
+    const Key &key = resident.back();
+    const auto position = residentPositions.find(key);
+    const auto value = values_.find(key);
+    const auto node = position->second;
+    // Reserve the ghost index before detaching the resident node.
+    ghostPositions.emplace(key, node);
+    residentPositions.erase(position);
+    ghost.splice(ghost.begin(), resident, node);
+    values_.erase(value);
   }
 
   void replace(const Key &incomingKey) {
@@ -168,11 +180,11 @@ private:
         b2Positions_.find(incomingKey) != b2Positions_.end();
     if (!t1_.empty() && (t1_.size() > targetT1Size_ ||
                          (incomingFromB2 && t1_.size() == targetT1Size_))) {
-      evictT1ToB1();
+      evictToGhost(t1_, t1Positions_, b1_, b1Positions_);
     } else if (!t2_.empty()) {
-      evictT2ToB2();
+      evictToGhost(t2_, t2Positions_, b2_, b2Positions_);
     } else if (!t1_.empty()) {
-      evictT1ToB1();
+      evictToGhost(t1_, t1Positions_, b1_, b1Positions_);
     }
   }
 
@@ -182,10 +194,10 @@ private:
         removeLeastRecent(b1_, b1Positions_);
         replace(key);
       } else {
-        const Key evictedKey = t1_.back();
-        t1Positions_.erase(evictedKey);
-        t1_.pop_back();
-        values_.erase(evictedKey);
+        const auto position = t1Positions_.find(t1_.back());
+        const auto value = values_.find(t1_.back());
+        eraseFromList(t1_, t1Positions_, position);
+        values_.erase(value);
       }
       return;
     }

@@ -1,20 +1,22 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include <algorithm>
+#include "cache/Sharding.h"
+
 #include <concepts>
 #include <cstddef>
-#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace cppcache::cache {
 
+// Least-recently-used cache. get and put are O(1). All operations are guarded
+// by a single mutex.
 template <typename Key, typename Value>
 class LruCache : public ICachePolicy<Key, Value> {
 public:
@@ -29,9 +31,8 @@ public:
 
   ~LruCache() override = default;
 
-  // 添加缓存
   void put(const Key &key, const Value &value) override {
-    if (capacity_ == 0)
+    if (!hasCapacity())
       return;
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -42,7 +43,13 @@ public:
       evictLeastRecent();
 
     entries_.emplace_front(key, value);
-    positions_.emplace(key, entries_.begin());
+    try {
+      positions_.emplace(key, entries_.begin());
+    } catch (...) {
+      // Drop the node the index never learned about, then rethrow.
+      entries_.pop_front();
+      throw;
+    }
   }
 
   bool get(const Key &key, Value &value) override {
@@ -58,14 +65,11 @@ public:
 
   Value get(const Key &key) override {
     Value value{};
-    // memset(&value, 0, sizeof(value));   // memset
-    // 是按字节设置内存的，对于复杂类型（如 string）使用 memset
-    // 可能会破坏对象的内部结构
-    get(key, value);
+    (void)get(key, value);
     return value;
   }
 
-  // 删除指定元素
+  // Removes `key` if present.
   virtual void remove(const Key &key) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = positions_.find(key);
@@ -76,6 +80,7 @@ public:
     positions_.erase(it);
   }
 
+  // Removes every entry.
   virtual void purge() {
     std::lock_guard<std::mutex> lock(mutex_);
     positions_.clear();
@@ -83,6 +88,8 @@ public:
   }
 
 protected:
+  bool hasCapacity() const noexcept { return capacity_ != 0; }
+
   // Updates the value and refreshes recency only if the key is already cached.
   // Lets subclasses probe and update with one lookup and no value copy.
   bool updateIfPresent(const Key &key, const Value &value) {
@@ -123,7 +130,11 @@ private:
   PositionMap positions_;
 };
 
-// LRU优化：Lru-k版本。 通过继承的方式进行再优化
+// LRU-K cache. A key is admitted to the main cache only after k accesses, so
+// one-off keys do not evict hot ones. Access counts live in a bounded LRU
+// history list; only `put` creates history entries (a `get` of an unknown key
+// does not), and the value is parked in the history entry until admission.
+// get and put are O(1) on average.
 template <typename Key, typename Value>
 class LruKCache : public LruCache<Key, Value> {
 public:
@@ -132,28 +143,35 @@ public:
   // LRU admission).
   LruKCache(int capacity, int historyCapacity, int k)
       : LruCache<Key, Value>(capacity),
-        k_(k > 0 && historyCapacity > 0 ? static_cast<std::size_t>(k)
-                                        : std::size_t{1}),
-        historyList_(
-            std::make_unique<LruCache<Key, HistoryEntry>>(historyCapacity)) {}
+        admissionThreshold_(k > 0 && historyCapacity > 0
+                                ? static_cast<std::size_t>(k)
+                                : std::size_t{1}),
+        historyCache_(historyCapacity) {}
 
   bool get(const Key &key, Value &value) override {
-    std::lock_guard<std::mutex> lock(k_mutex_);
+    if (!this->hasCapacity())
+      return false;
+
+    std::lock_guard<std::mutex> lock(admissionMutex_);
     if (LruCache<Key, Value>::get(key, value))
       return true;
 
+    // Only put creates history entries; reading an unknown key must not
+    // occupy the bounded history list.
     HistoryEntry history;
-    (void)historyList_->get(key, history);
+    if (!historyCache_.get(key, history))
+      return false;
     ++history.accessCount;
 
-    if (history.accessCount >= k_ && history.value) {
+    if (history.accessCount >= admissionThreshold_ && history.value) {
+      // The output is assigned last: `value` may be the same object as `key`.
+      historyCache_.remove(key);
+      LruCache<Key, Value>::put(key, *history.value);
       value = *history.value;
-      historyList_->remove(key);
-      LruCache<Key, Value>::put(key, value);
       return true;
     }
 
-    historyList_->put(key, history);
+    historyCache_.put(key, history);
     return false;
   }
 
@@ -164,34 +182,37 @@ public:
   }
 
   void put(const Key &key, const Value &value) override {
-    std::lock_guard<std::mutex> lock(k_mutex_);
+    if (!this->hasCapacity())
+      return;
+
+    std::lock_guard<std::mutex> lock(admissionMutex_);
     if (this->updateIfPresent(key, value))
       return;
 
     HistoryEntry history;
-    (void)historyList_->get(key, history);
+    (void)historyCache_.get(key, history);
     ++history.accessCount;
     history.value = value;
 
-    if (history.accessCount >= k_) {
-      historyList_->remove(key);
+    if (history.accessCount >= admissionThreshold_) {
+      historyCache_.remove(key);
       LruCache<Key, Value>::put(key, value);
       return;
     }
 
-    historyList_->put(key, history);
+    historyCache_.put(key, history);
   }
 
   void remove(const Key &key) override {
-    std::lock_guard<std::mutex> lock(k_mutex_);
+    std::lock_guard<std::mutex> lock(admissionMutex_);
     LruCache<Key, Value>::remove(key);
-    historyList_->remove(key);
+    historyCache_.remove(key);
   }
 
   void purge() override {
-    std::lock_guard<std::mutex> lock(k_mutex_);
+    std::lock_guard<std::mutex> lock(admissionMutex_);
     LruCache<Key, Value>::purge();
-    historyList_->purge();
+    historyCache_.purge();
   }
 
 private:
@@ -200,60 +221,51 @@ private:
     std::optional<Value> value;
   };
 
-  std::size_t k_;
-  std::mutex k_mutex_;
-  std::unique_ptr<LruCache<Key, HistoryEntry>> historyList_;
+  const std::size_t admissionThreshold_;
+  // Serializes operations that span the main cache and history.
+  std::mutex admissionMutex_;
+  LruCache<Key, HistoryEntry> historyCache_;
 };
 
-// lru优化：对lru进行分片，提高高并发使用的性能
+// LRU cache split into independent shards to reduce lock contention. A key
+// always maps to the same shard, and only that shard's mutex is taken. get and
+// put are O(1).
 template <typename Key, typename Value>
 class ShardedLruCache : public ICachePolicy<Key, Value> {
 public:
-  ShardedLruCache(std::size_t capacity, int sliceNum)
-      : capacity_(capacity), sliceNum_(resolveSliceCount(capacity, sliceNum)) {
-    const std::size_t baseSize = capacity_ / sliceNum_;
-    const std::size_t remainder = capacity_ % sliceNum_;
-    for (std::size_t i = 0; i < sliceNum_; ++i) {
-      const std::size_t sliceSize = baseSize + (i < remainder ? 1 : 0);
-      slices_.emplace_back(std::make_unique<LruCache<Key, Value>>(sliceSize));
+  // Capacity is divided as evenly as possible across the shards. A
+  // non-positive `shardCount` selects the hardware concurrency.
+  ShardedLruCache(std::size_t capacity, int shardCount)
+      : shardCount_(detail::resolveShardCount(capacity, shardCount)) {
+    const std::size_t baseSize = capacity / shardCount_;
+    const std::size_t remainder = capacity % shardCount_;
+    for (std::size_t i = 0; i < shardCount_; ++i) {
+      const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
+      shards_.emplace_back(std::make_unique<LruCache<Key, Value>>(shardSize));
     }
   }
 
   void put(const Key &key, const Value &value) override {
-    // 获取key的hash值，并计算出对应的分片索引
-    slices_[sliceIndex(key)]->put(key, value);
+    shardFor(key).put(key, value);
   }
 
   bool get(const Key &key, Value &value) override {
-    // 获取key的hash值，并计算出对应的分片索引
-    return slices_[sliceIndex(key)]->get(key, value);
+    return shardFor(key).get(key, value);
   }
 
   Value get(const Key &key) override {
     Value value{};
-    get(key, value);
+    (void)get(key, value);
     return value;
   }
 
 private:
-  // 将key转换为对应hash值
-  static std::size_t resolveSliceCount(std::size_t capacity, int requested) {
-    std::size_t count = requested > 0
-                            ? static_cast<std::size_t>(requested)
-                            : std::max(1u, std::thread::hardware_concurrency());
-    if (capacity > 0)
-      count = std::min(count, capacity);
-    return std::max<std::size_t>(1, count);
+  LruCache<Key, Value> &shardFor(const Key &key) {
+    return *shards_[detail::shardIndex(key, shardCount_)];
   }
 
-  std::size_t sliceIndex(const Key &key) const {
-    return std::hash<Key>{}(key) % sliceNum_;
-  }
-
-private:
-  std::size_t capacity_;                                      // 总容量
-  std::size_t sliceNum_;                                      // 切片数量
-  std::vector<std::unique_ptr<LruCache<Key, Value>>> slices_; // 切片LRU缓存
+  std::size_t shardCount_;
+  std::vector<std::unique_ptr<LruCache<Key, Value>>> shards_;
 };
 
 } // namespace cppcache::cache

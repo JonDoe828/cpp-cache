@@ -118,8 +118,8 @@ TEST_CASE("KV snapshots preserve data and request deduplication",
 TEST_CASE("KV request deduplication metadata remains bounded",
           "[state-machine][boundary]") {
   KvStateMachine stateMachine(std::make_unique<InMemoryKvStore>());
-  for (std::size_t client = 0;
-       client <= KvStateMachine::kMaxTrackedClients; ++client) {
+  for (std::size_t client = 0; client <= KvStateMachine::kMaxTrackedClients;
+       ++client) {
     REQUIRE(stateMachine
                 .apply({KvOperation::Put, "key", std::to_string(client),
                         "client-" + std::to_string(client), 1})
@@ -141,15 +141,14 @@ TEST_CASE("KV deduplication evicts the least recently applied client",
                 .applied);
   }
 
-  REQUIRE(stateMachine
-              .apply({KvOperation::Put, "key", "refreshed", "client-0", 2})
-              .applied);
+  REQUIRE(
+      stateMachine.apply({KvOperation::Put, "key", "refreshed", "client-0", 2})
+          .applied);
 
   KvStateMachine restored(std::make_unique<InMemoryKvStore>());
   restored.restore(cppcache::storage::decodeSnapshot(
       cppcache::storage::encodeSnapshot(stateMachine.snapshot())));
-  REQUIRE(restored
-              .apply({KvOperation::Put, "key", "new", "new-client", 1})
+  REQUIRE(restored.apply({KvOperation::Put, "key", "new", "new-client", 1})
               .applied);
 
   const auto snapshot = restored.snapshot();
@@ -160,7 +159,8 @@ TEST_CASE("KV deduplication evicts the least recently applied client",
 
 TEST_CASE("KV wire codec uses platform-independent big-endian integers",
           "[state-machine][codec]") {
-  const KvCommand command{KvOperation::Append, "k", "v", "c", 0x0102030405060708};
+  const KvCommand command{KvOperation::Append, "k", "v", "c",
+                          0x0102030405060708};
   const std::string encoded = cppcache::storage::encodeCommand(command);
 
   REQUIRE(static_cast<unsigned char>(encoded.at(0)) == 1);
