@@ -118,7 +118,7 @@ TEST_CASE("Raft commits an entry only after majority replication",
   REQUIRE(followerCommitted.back().command.value == "value");
 }
 
-TEST_CASE("Raft replication builders tolerate concurrent leader step-down",
+TEST_CASE("Raft does not build replication requests after leader step-down",
           "[raft][regression]") {
   RaftCore node(1, {}, std::make_shared<MemoryRaftStorage>());
   node.startElection();

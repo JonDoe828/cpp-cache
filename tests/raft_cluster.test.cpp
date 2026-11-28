@@ -474,8 +474,10 @@ TEST_CASE("Raft worker survives repeated concurrent leader step-down",
   running.store(false, std::memory_order_relaxed);
   higherTermVotes.join();
 
-  for (const auto &[id, node] : cluster.nodes)
+  for (const auto &[id, node] : cluster.nodes) {
     REQUIRE(node->currentTerm() >= 100);
+    REQUIRE_FALSE(node->workerFailure());
+  }
 }
 
 TEST_CASE("Raft worker reports failures and can be restarted safely",

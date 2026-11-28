@@ -79,6 +79,25 @@ TEST_CASE("LFU: eviction tie-breaker within same frequency evicts "
   REQUIRE(v == "c");
 }
 
+TEST_CASE("LFU: removing the coldest key preserves subsequent eviction",
+          "[lfu]") {
+  LfuCache<int, std::string> cache(2);
+  cache.put(1, "hot");
+  cache.put(2, "cold");
+  REQUIRE(cache.get(1) == "hot");
+
+  cache.remove(2);
+  cache.remove(2);
+  std::string value;
+  REQUIRE_FALSE(cache.get(2, value));
+
+  cache.put(3, "next");
+  cache.put(4, "newest");
+  REQUIRE_FALSE(cache.get(3, value));
+  REQUIRE(cache.get(1) == "hot");
+  REQUIRE(cache.get(4) == "newest");
+}
+
 TEST_CASE("LFU: capacity 0 does nothing", "[lfu]") {
   LfuCache<int, int> cache(0);
 
@@ -125,19 +144,16 @@ TEST_CASE("LFU: negative capacity stores nothing", "[lfu][boundary]") {
   REQUIRE_FALSE(cache.get(1, value));
 }
 
-TEST_CASE("LFU: accepts any integer capacity type", "[lfu][boundary]") {
+TEST_CASE("LFU: accepts long and std::size_t capacities", "[lfu][boundary]") {
   LfuCache<int, int> fromLong(2L);
   LfuCache<int, int> fromSize(std::size_t{2}, 100);
-  LfuCache<int, int> fromNegative(-1);
 
   fromLong.put(1, 10);
   fromSize.put(1, 10);
-  fromNegative.put(1, 10);
 
   int value = 0;
   REQUIRE(fromLong.get(1, value));
   REQUIRE(fromSize.get(1, value));
-  REQUIRE_FALSE(fromNegative.get(1, value));
 }
 
 TEST_CASE("Sharded LFU: basic put/get works across shards", "[sharded-lfu]") {

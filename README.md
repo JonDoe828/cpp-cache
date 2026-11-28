@@ -44,6 +44,16 @@ Projects that use this repository through `add_subdirectory` can link the
 The cache policies are local acceleration components. Authoritative data is
 owned by an `IKvStore` implementation and is never removed by cache eviction.
 
+![cpp-cache cluster overview](docs/architecture-sketch-en-1-overview.drawio.png)
+
+![cpp_cache_node module layers](docs/architecture-sketch-en-2-layers.drawio.png)
+
+The diagrams are draw.io files: [English](docs/architecture-sketch-en.drawio)
+and [Chinese](docs/architecture.drawio). The PNG files embed the diagram, so
+draw.io can also open them for editing.
+
+The call path between the main classes:
+
 ```mermaid
 flowchart LR
     Client[cpp_cache_cli / TcpKvClient] -->|client RPC| Transport[TcpTransport]
@@ -54,15 +64,14 @@ flowchart LR
     Node -->|committed commands| StateMachine[KvStateMachine]
     StateMachine --> CachedStore[CachedKvStore]
     CachedStore -->|authoritative data| MemoryStore[InMemoryKvStore]
-    CachedStore -->|local acceleration| Cache[LRU cache]
+    CachedStore -->|local acceleration| Cache[Selected cache policy]
 ```
 
 - `InMemoryKvStore` provides a thread-safe in-memory authoritative store.
-- `CachedKvStore` adds a bounded local LRU cache in front of any `IKvStore`. It
-  shows read-through caching with invalidation on write, and uses `LruCache`
-  directly because `ICachePolicy` has no `remove` or `purge`. With the
-  in-memory store behind it there is nothing slower to hide, so it costs read
-  throughput instead of saving it (see the measurements below).
+- `CachedKvStore` adds a bounded local cache in front of any `IKvStore`. Cache
+  misses read from the backing store. Writes, deletes, and restores invalidate
+  cached values. Nodes select a cache policy from their own workload by
+  default. The measurements below use LRU with an in-memory backing store.
 - `KvStateMachine` applies deterministic put, append, and erase commands,
   rejects duplicate client requests within a bounded client window, and
   snapshots both data and deduplication state.
@@ -358,35 +367,51 @@ the summary can be checked rather than inferred from a single run.
 
 ## Cache Policy Benchmark
 
-`cache_policy_benchmark` replays three workloads with fixed seeds against every
-policy and prints the hit rate of `get`. Repeated runs print the same numbers.
+`cache_policy_benchmark` replays three workloads with fixed seeds against the
+seven configurations below and prints the hit rate of `get`.
 
 ```bash
 cmake --build build-release --target cache_policy_benchmark -j2
 ./build-release/cache_policy_benchmark
 ```
 
-| Workload | Capacity | LRU | LFU | ARC | LRU-K | LFU-Aging |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hot keys: 70% of accesses on 20 keys, the rest on 5,000 | 20 | 49.71% | 66.91% | 66.59% | 62.85% | 66.96% |
-| Loop scan over 500 keys with random jumps | 50 | 4.56% | 8.85% | 7.40% | 20.62% | 8.85% |
-| Workload shift: five phases with different patterns | 30 | 54.60% | 38.48% | 55.34% | 61.93% | 55.69% |
+| Workload | Main capacity | LRU | LFU | ARC | LRU-K | LFU-K | ARC-K | LFU-Aging |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot keys: 70% of accesses on 20 keys, the rest on 5,000 | 20 | 49.71% | 66.91% | 66.59% | 62.85% | 74.42% | 74.33% | 66.96% |
+| Loop scan over 500 keys with random jumps | 50 | 4.56% | 8.85% | 7.40% | 20.62% | 24.14% | 23.81% | 8.85% |
+| Workload shift: five phases with different patterns | 30 | 54.60% | 38.48% | 55.34% | 61.93% | 49.43% | 62.50% | 55.69% |
 
-- LFU is the weakest policy when the workload shifts (38.48%); aging brings it
-  back to 55.69%, level with LRU and ARC.
-- ARC needs no parameter and stays close to the better of LRU and LFU in the
-  hot-key and shift workloads.
-- LRU-K (k = 2) leads in the scan and shift workloads; it pays for that with a
-  separate history list.
+LFU-K leads on hot keys and loop scans. ARC-K leads when the workload shifts,
+just ahead of LRU-K.
 
-Between 10% and 30% of operations are `put`. A `get` miss does not load the
-key, so only writes fill the cache, and ARC only adapts on `put`. LFU-Aging
+All seven configurations have the same main capacity. The three K variants
+use `k = 2` and can store candidate values for the scenario's entire key space.
+Between 10% and 30% of operations are `put`. Only writes supply new values,
+and reads can promote values already held in candidate history. LFU-Aging
 uses `maxAverageNum = 10` in every workload; the library default is an average
 of 1,000,000 accesses per entry, which none of these workloads reaches.
 
+The Raft service fills its local cache on read misses and limits K history to
+the main capacity. Measure the service with your own workload to compare
+end-to-end throughput and latency, including network and replication costs.
+
 ## Run a Three-Node Cluster
 
-Start each command in a separate terminal:
+Each node defaults to `--cache-policy auto` and starts with LRU-K. It collects
+4,096 local operations per sample and evaluates LRU, LFU, ARC, LRU-K, LFU-K,
+and ARC-K on the read that fills the sample or the next successful read.
+A node switches only when another policy earns more read hits in the replay.
+Ties keep the active policy. A newly selected cache warms up as requests arrive.
+Each node logs its active policy and replicates the same KV data.
+
+Use `--cache-policy lru`, `lfu`, `arc`, `lru-k`, `lfu-k`, or `arc-k` to pin
+one policy for the life of the node process. LFU uses the library's default
+aging threshold. The three K variants share an admission rule. They hold
+candidate keys and values in a history bounded by `--cache-capacity` and
+move a candidate into the main cache on its second access.
+
+Start each command in a separate terminal. All three nodes select their policy
+automatically.
 
 ```bash
 ./build/cpp_cache_node --id 1 --listen 127.0.0.1:7001 \

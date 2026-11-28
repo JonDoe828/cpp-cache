@@ -50,12 +50,8 @@ public:
       return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    auto nodeIt = nodes_.find(key);
-    if (nodeIt != nodes_.end()) {
-      nodeIt->second.value = value;
-      promote(nodeIt);
+    if (updateIfPresentLocked(key, value))
       return;
-    }
 
     FrequencyList pending;
     pending.push_back(key);
@@ -72,11 +68,7 @@ public:
         frequencyBuckets_.erase(bucket);
 
       // Eviction may have emptied the old minimum-frequency bucket.
-      minFrequency_ = 0;
-      for (const auto &[frequency, keys] : frequencyBuckets_) {
-        if (minFrequency_ == 0 || frequency < minFrequency_)
-          minFrequency_ = frequency;
-      }
+      updateMinFrequency();
       throw;
     }
     minFrequency_ = 1;
@@ -101,8 +93,21 @@ public:
     return value;
   }
 
+  // Removes the key if present. If the lowest bucket becomes empty, find the
+  // next non-empty bucket so later evictions still target the minimum.
+  virtual void remove(const Key &key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto nodeIt = nodes_.find(key);
+    if (nodeIt == nodes_.end())
+      return;
+
+    eraseEntry(nodeIt);
+    if (frequencyBuckets_.find(minFrequency_) == frequencyBuckets_.end())
+      updateMinFrequency();
+  }
+
   // Removes every entry and resets the frequency bookkeeping.
-  void purge() {
+  virtual void purge() {
     std::lock_guard<std::mutex> lock(mutex_);
     nodes_.clear();
     frequencyBuckets_.clear();
@@ -110,7 +115,25 @@ public:
     totalFrequency_ = 0;
   }
 
+protected:
+  bool hasCapacity() const noexcept { return capacity_ != 0; }
+
+  bool updateIfPresent(const Key &key, const Value &value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return updateIfPresentLocked(key, value);
+  }
+
 private:
+  bool updateIfPresentLocked(const Key &key, const Value &value) {
+    auto nodeIt = nodes_.find(key);
+    if (nodeIt == nodes_.end())
+      return false;
+
+    nodeIt->second.value = value;
+    promote(nodeIt);
+    return true;
+  }
+
   using FrequencyList = std::list<Key>;
 
   struct Entry {
@@ -151,14 +174,27 @@ private:
       return;
 
     auto nodeIt = nodes_.find(bucketIt->second.front());
-    if (nodeIt != nodes_.end()) {
-      totalFrequency_ -= nodeIt->second.frequency;
-      nodes_.erase(nodeIt);
-    }
-    bucketIt->second.pop_front();
+    if (nodeIt != nodes_.end())
+      eraseEntry(nodeIt);
+  }
+
+  void eraseEntry(NodeIterator nodeIt) {
+    const auto &entry = nodeIt->second;
+    auto bucketIt = frequencyBuckets_.find(entry.frequency);
+    bucketIt->second.erase(entry.position);
+    totalFrequency_ -= entry.frequency;
+    nodes_.erase(nodeIt);
 
     if (bucketIt->second.empty())
       frequencyBuckets_.erase(bucketIt);
+  }
+
+  void updateMinFrequency() {
+    minFrequency_ = 0;
+    for (const auto &[frequency, keys] : frequencyBuckets_) {
+      if (minFrequency_ == 0 || frequency < minFrequency_)
+        minFrequency_ = frequency;
+    }
   }
 
   // Halves every frequency (minimum 1) when the average frequency exceeds

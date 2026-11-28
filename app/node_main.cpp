@@ -11,11 +11,47 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
+
+using CachePolicy = cppcache::storage::CachedKvStore::Policy;
+
+struct CachePolicyOption {
+  std::string_view name;
+  CachePolicy policy;
+};
+
+constexpr CachePolicyOption kDefaultCachePolicy{"auto", CachePolicy::Auto};
+constexpr CachePolicyOption kCachePolicies[]{kDefaultCachePolicy,
+                                             {"lru", CachePolicy::Lru},
+                                             {"lfu", CachePolicy::Lfu},
+                                             {"arc", CachePolicy::Arc},
+                                             {"lru-k", CachePolicy::LruK},
+                                             {"lfu-k", CachePolicy::LfuK},
+                                             {"arc-k", CachePolicy::ArcK}};
+
+CachePolicyOption parseCachePolicy(std::string_view value) {
+  for (const auto &option : kCachePolicies) {
+    if (value == option.name)
+      return option;
+  }
+  throw std::invalid_argument(
+      "invalid --cache-policy '" + std::string(value) +
+      "' (expected auto, lru, lfu, arc, lru-k, lfu-k, or arc-k)");
+}
+
+std::string_view cachePolicyName(CachePolicy policy) {
+  for (const auto &option : kCachePolicies) {
+    if (policy == option.policy)
+      return option.name;
+  }
+  return "unknown";
+}
 
 volatile std::sig_atomic_t stopRequested = 0;
 
@@ -27,6 +63,7 @@ struct Configuration {
   std::unordered_map<cppcache::raft::NodeId, cppcache::raft::Endpoint> peers;
   std::string dataPath;
   std::size_t cacheCapacity{1024};
+  CachePolicyOption cachePolicy{kDefaultCachePolicy};
   std::size_t snapshotThreshold{1000};
 };
 
@@ -53,6 +90,8 @@ Configuration parseArguments(int argc, char **argv) {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
       configuration.cacheCapacity = std::stoull(value);
+    } else if (option == "--cache-policy") {
+      configuration.cachePolicy = parseCachePolicy(value);
     } else if (option == "--snapshot-threshold") {
       configuration.snapshotThreshold = std::stoull(value);
     } else {
@@ -78,10 +117,12 @@ int main(int argc, char **argv) {
 
     auto raftStorage = std::make_shared<cppcache::raft::FileRaftStorage>(
         configuration.dataPath);
+    auto cachedStore = std::make_unique<cppcache::storage::CachedKvStore>(
+        std::make_unique<cppcache::storage::InMemoryKvStore>(),
+        configuration.cacheCapacity, configuration.cachePolicy.policy);
+    const auto *cacheStatus = cachedStore.get();
     auto stateMachine = std::make_unique<cppcache::storage::KvStateMachine>(
-        std::make_unique<cppcache::storage::CachedKvStore>(
-            std::make_unique<cppcache::storage::InMemoryKvStore>(),
-            configuration.cacheCapacity));
+        std::move(cachedStore));
     cppcache::raft::RaftNodeOptions options;
     options.snapshotThreshold = configuration.snapshotThreshold;
     cppcache::raft::RaftNode node(configuration.id, peerIds, raftStorage,
@@ -91,15 +132,31 @@ int main(int argc, char **argv) {
     transport->attach(&node);
     node.setTransport(transport);
 
+    const bool automatic =
+        configuration.cachePolicy.policy == CachePolicy::Auto;
+    auto activePolicy = cacheStatus->activePolicy();
     std::signal(SIGINT, requestStop);
     std::signal(SIGTERM, requestStop);
     transport->start();
     node.start();
     std::cout << "node " << configuration.id << " listening on "
               << configuration.listen.host << ':' << configuration.listen.port
-              << '\n';
-    while (!stopRequested && !node.workerFailure())
+              << '\n'
+              << "cache policy " << configuration.cachePolicy.name << '\n';
+    if (automatic)
+      std::cout << "active cache policy " << cachePolicyName(activePolicy)
+                << std::endl;
+    while (!stopRequested && !node.workerFailure()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (automatic) {
+        const auto selectedPolicy = cacheStatus->activePolicy();
+        if (activePolicy != selectedPolicy) {
+          activePolicy = selectedPolicy;
+          std::cout << "active cache policy " << cachePolicyName(activePolicy)
+                    << std::endl;
+        }
+      }
+    }
     node.stop();
     transport->stop();
     if (const auto failure = node.workerFailure()) {

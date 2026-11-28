@@ -1,7 +1,6 @@
-// Measures the hit rate of five cache policies (LRU, LFU, ARC, LRU-K and
-// LFU-Aging) on three deterministic synthetic workloads. A `get` miss does not
-// load the key: only `put` fills a cache, so the numbers reflect which keys
-// each policy chooses to keep, not a read-through loader.
+// Compares LRU, LFU, ARC, their K-admission variants, and LFU-Aging on three
+// deterministic workloads. Only `put` supplies values. A `get` miss leaves
+// the value unloaded.
 
 #include "cache/ArcCache.h"
 #include "cache/ICachePolicy.h"
@@ -18,6 +17,7 @@
 
 using cppcache::cache::ArcCache;
 using cppcache::cache::ICachePolicy;
+using cppcache::cache::KAdmissionCache;
 using cppcache::cache::LfuCache;
 using cppcache::cache::LruCache;
 using cppcache::cache::LruKCache;
@@ -26,8 +26,7 @@ namespace {
 
 using Policy = ICachePolicy<int, std::string>;
 
-// LRU-K promotes a key after this many accesses.
-constexpr int kLruKAccessCount = 2;
+constexpr int kAdmissionThreshold = 2;
 
 // LFU-Aging halves frequencies once the average frequency per cached entry
 // exceeds this value, so stale hot keys eventually lose their lead.
@@ -50,21 +49,24 @@ struct Operation {
   bool isPut;
 };
 
-// The five policies under test, built with the same capacity.
-// `historyCapacity` is the LRU-K history size; it is set to cover the
-// scenario's whole key space so that the history itself never evicts.
+// All policies share the same main capacity. Each K variant has a history
+// sized to the scenario's key space so history eviction cannot affect scores.
 class PolicySet {
 public:
   PolicySet(int capacity, int historyCapacity)
       : lru_(capacity), lfu_(capacity), arc_(capacity),
-        lruK_(capacity, historyCapacity, kLruKAccessCount),
+        lruK_(capacity, historyCapacity, kAdmissionThreshold),
+        lfuK_(capacity, historyCapacity, kAdmissionThreshold),
+        arcK_(capacity, historyCapacity, kAdmissionThreshold),
         lfuAging_(capacity, kAgingThreshold) {}
 
-  std::array<NamedPolicy, 5> policies() {
+  std::array<NamedPolicy, 7> policies() {
     return {{{"LRU", &lru_},
              {"LFU", &lfu_},
              {"ARC", &arc_},
              {"LRU-K", &lruK_},
+             {"LFU-K", &lfuK_},
+             {"ARC-K", &arcK_},
              {"LFU-Aging", &lfuAging_}}};
   }
 
@@ -73,6 +75,8 @@ private:
   LfuCache<int, std::string> lfu_;
   ArcCache<int, std::string> arc_;
   LruKCache<int, std::string> lruK_;
+  KAdmissionCache<int, std::string, LfuCache<int, std::string>> lfuK_;
+  KAdmissionCache<int, std::string, ArcCache<int, std::string>> arcK_;
   LfuCache<int, std::string> lfuAging_;
 };
 

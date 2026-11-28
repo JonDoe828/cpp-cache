@@ -9,7 +9,7 @@
 
 using cppcache::cache::ArcCache;
 
-TEST_CASE("ARC: basic put, get, and update", "[arc]") {
+TEST_CASE("ARC: reads back inserted and updated values", "[arc]") {
   ArcCache<int, std::string> cache(2);
   cache.put(1, "a");
 
@@ -58,6 +58,71 @@ TEST_CASE("ARC: ghost hits adapt without exceeding capacity", "[arc]") {
   REQUIRE(cache.get(1, value));
   REQUIRE(value == "one-new");
   REQUIRE(cache.size() == 2);
+}
+
+TEST_CASE("ARC: removing a resident leaves room for another value", "[arc]") {
+  ArcCache<int, int> cache(2);
+  cache.put(1, 10);
+  REQUIRE(cache.get(1) == 10);
+  cache.put(2, 20);
+  cache.put(3, 30); // key 2 moves to B1
+
+  cache.remove(1); // remove from T2
+  REQUIRE(cache.get(1) == 0);
+
+  SECTION("An unseen key uses the vacant slot") {
+    cache.put(4, 40);
+    REQUIRE(cache.get(4) == 40);
+  }
+  SECTION("A remembered key uses the vacant slot") {
+    cache.put(2, 21);
+    REQUIRE(cache.get(2) == 21);
+  }
+  REQUIRE(cache.get(3) == 30);
+  REQUIRE(cache.size() == 2);
+}
+
+TEST_CASE("ARC: removing a ghost forgets its eviction history", "[arc]") {
+  ArcCache<int, int> cache(2);
+  cache.put(1, 10);
+  REQUIRE(cache.get(1) == 10);
+  cache.put(2, 20);
+  cache.put(3, 30); // key 2 moves to B1
+
+  SECTION("Removing a B1 key prevents a recent-history hit") {
+    cache.remove(2);
+    cache.put(2, 21);
+    REQUIRE(cache.get(1) == 10);
+    REQUIRE(cache.get(3) == 0);
+  }
+  SECTION("Removing a B2 key prevents a frequent-history hit") {
+    cache.put(2, 21); // key 1 moves to B2
+    cache.remove(1);
+    cache.put(1, 11);
+    REQUIRE(cache.get(3) == 30);
+    REQUIRE(cache.get(2) == 0);
+  }
+}
+
+TEST_CASE("ARC: purge resets residents and adaptive behavior", "[arc]") {
+  ArcCache<int, int> cache(2);
+  cache.put(1, 10);
+  REQUIRE(cache.get(1) == 10);
+  cache.put(2, 20);
+  cache.put(3, 30);
+  cache.put(2, 21); // B1 hit raises the T1 target
+
+  cache.purge();
+  REQUIRE(cache.size() == 0);
+  REQUIRE(cache.get(2) == 0);
+  REQUIRE(cache.get(3) == 0);
+
+  cache.put(1, 11);
+  REQUIRE(cache.get(1) == 11);
+  cache.put(2, 22);
+  cache.put(3, 33);
+  REQUIRE(cache.get(1) == 11);
+  REQUIRE(cache.get(2) == 0);
 }
 
 TEST_CASE("ARC: zero capacity stores nothing", "[arc][boundary]") {

@@ -34,20 +34,8 @@ public:
       return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-
-    auto t1It = t1Positions_.find(key);
-    if (t1It != t1Positions_.end()) {
-      values_[key] = value;
-      promoteToT2(key, t1It);
+    if (updateIfPresentLocked(key, value))
       return;
-    }
-
-    auto t2It = t2Positions_.find(key);
-    if (t2It != t2Positions_.end()) {
-      values_[key] = value;
-      moveToFront(t2_, t2It);
-      return;
-    }
 
     auto b1It = b1Positions_.find(key);
     if (b1It != b1Positions_.end()) {
@@ -108,16 +96,75 @@ public:
     return value;
   }
 
+  // Forget the key completely, including any eviction history.
+  virtual void remove(const Key &key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto t1Position = t1Positions_.find(key);
+        t1Position != t1Positions_.end()) {
+      values_.erase(key);
+      eraseFromList(t1_, t1Positions_, t1Position);
+    } else if (auto t2Position = t2Positions_.find(key);
+               t2Position != t2Positions_.end()) {
+      values_.erase(key);
+      eraseFromList(t2_, t2Positions_, t2Position);
+    } else if (auto b1Position = b1Positions_.find(key);
+               b1Position != b1Positions_.end()) {
+      eraseFromList(b1_, b1Positions_, b1Position);
+    } else if (auto b2Position = b2Positions_.find(key);
+               b2Position != b2Positions_.end()) {
+      eraseFromList(b2_, b2Positions_, b2Position);
+    }
+  }
+
+  virtual void purge() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    values_.clear();
+    t1Positions_.clear();
+    t2Positions_.clear();
+    b1Positions_.clear();
+    b2Positions_.clear();
+    t1_.clear();
+    t2_.clear();
+    b1_.clear();
+    b2_.clear();
+    targetT1Size_ = 0;
+  }
+
   // Number of resident entries (ghost keys are not counted).
   std::size_t size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return values_.size();
   }
 
+protected:
+  bool hasCapacity() const noexcept { return capacity_ != 0; }
+
+  bool updateIfPresent(const Key &key, const Value &value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return updateIfPresentLocked(key, value);
+  }
+
 private:
   using KeyList = std::list<Key>;
   using PositionMap = std::unordered_map<Key, typename KeyList::iterator>;
   using PositionIterator = typename PositionMap::iterator;
+
+  bool updateIfPresentLocked(const Key &key, const Value &value) {
+    auto t1It = t1Positions_.find(key);
+    if (t1It != t1Positions_.end()) {
+      values_[key] = value;
+      promoteToT2(key, t1It);
+      return true;
+    }
+
+    auto t2It = t2Positions_.find(key);
+    if (t2It == t2Positions_.end())
+      return false;
+
+    values_[key] = value;
+    moveToFront(t2_, t2It);
+    return true;
+  }
 
   static void eraseFromList(KeyList &list, PositionMap &positions,
                             PositionIterator positionIt) {
@@ -176,6 +223,11 @@ private:
   }
 
   void replace(const Key &incomingKey) {
+    // Invalidation can free a resident slot while ghosts still occupy the
+    // directory. Fill that slot without evicting another resident.
+    if (values_.size() < capacity_)
+      return;
+
     const bool incomingFromB2 =
         b2Positions_.find(incomingKey) != b2Positions_.end();
     if (!t1_.empty() && (t1_.size() > targetT1Size_ ||

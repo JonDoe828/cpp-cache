@@ -161,15 +161,14 @@ TEST_CASE("LRU: random workload smoke test", "[lru][smoke]") {
   REQUIRE(hits > 0);
 }
 
-TEST_CASE("LRU-K: put does not immediately enter main cache, get promotes at k",
+TEST_CASE("LRU-K: get misses until the admission threshold is reached",
           "[lruk]") {
-  // main capacity 2, history capacity 10, k = 2
-  LruKCache<int, std::string> cache(2, 10, 2);
+  LruKCache<int, std::string> cache(2, 10, 3);
 
   cache.put(1, "a");
 
-  // put counted as the first access; this get is the second, reaching k, so the
-  // value parked in the history entry is admitted to the main cache.
+  // put is the first access, so the second get reaches the threshold.
+  REQUIRE(cache.get(1).empty());
   REQUIRE(cache.get(1) == "a");
 
   // Now served from the main cache.

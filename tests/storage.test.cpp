@@ -5,6 +5,7 @@
 #include "storage/KvCodec.h"
 #include "storage/KvStateMachine.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <stdexcept>
@@ -19,6 +20,35 @@ using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
 using cppcache::storage::KvSnapshot;
 using cppcache::storage::KvStateMachine;
+
+namespace {
+
+using CachePolicy = CachedKvStore::Policy;
+constexpr std::array cachePolicies{CachePolicy::Lru, CachePolicy::Lfu,
+                                   CachePolicy::Arc, CachePolicy::LruK,
+                                   CachePolicy::LfuK, CachePolicy::ArcK};
+
+class ReadCountingStore final : public IKvStore {
+public:
+  std::optional<std::string> get(const std::string &key) override {
+    ++reads;
+    return store_.get(key);
+  }
+  void put(const std::string &key, const std::string &value) override {
+    store_.put(key, value);
+  }
+  bool erase(const std::string &key) override { return store_.erase(key); }
+  std::size_t size() const override { return store_.size(); }
+  Entries snapshot() const override { return store_.snapshot(); }
+  void restore(const Entries &entries) override { store_.restore(entries); }
+
+  std::size_t reads{0};
+
+private:
+  InMemoryKvStore store_;
+};
+
+} // namespace
 
 TEST_CASE("in-memory KV store supports CRUD and snapshots", "[storage]") {
   InMemoryKvStore store;
@@ -48,19 +78,120 @@ TEST_CASE("cache eviction never removes authoritative KV data", "[storage]") {
   REQUIRE(store.get("beta") == "two");
 }
 
+TEST_CASE("cached KV uses the selected policy for eviction and admission",
+          "[storage]") {
+  for (const auto policy : cachePolicies) {
+    CAPTURE(static_cast<int>(policy));
+    auto backingStore = std::make_unique<ReadCountingStore>();
+    const auto *readCounter = backingStore.get();
+    CachedKvStore store(std::move(backingStore), 2, policy);
+
+    store.put("hot", "value");
+    REQUIRE(store.get("hot") == "value");
+    store.put("cold", "value");
+    store.put("new", "value");
+
+    // The other policies keep the hot value. LRU fetches it again.
+    REQUIRE(store.get("hot") == "value");
+    REQUIRE(readCounter->reads == (policy == CachePolicy::Lru ? 1u : 0u));
+  }
+}
+
+TEST_CASE("LFU-K and ARC-K keep first accesses in candidate history",
+          "[storage][cache-policy]") {
+  for (const auto policy : {CachePolicy::LfuK, CachePolicy::ArcK}) {
+    CAPTURE(static_cast<int>(policy));
+    auto backingStore = std::make_unique<ReadCountingStore>();
+    const auto *readCounter = backingStore.get();
+    CachedKvStore store(std::move(backingStore), 1, policy);
+
+    store.put("hot", "one");
+    REQUIRE(store.get("hot") == "one");
+    store.put("candidate", "two");
+    REQUIRE(store.get("hot") == "one");
+    REQUIRE(readCounter->reads == 0);
+
+    REQUIRE(store.get("candidate") == "two");
+    REQUIRE(readCounter->reads == 0);
+    REQUIRE(store.get("hot") == "one");
+    REQUIRE(readCounter->reads == 1);
+  }
+}
+
+TEST_CASE("cached KV switches to the better policy in successive samples",
+          "[storage][cache-policy]") {
+  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2,
+                      CachePolicy::Auto);
+  REQUIRE(store.activePolicy() == CachePolicy::LruK);
+
+  store.put("alpha", "one");
+  store.put("beta", "two");
+  store.put("gamma", "three");
+  const IKvStore::Entries expected{
+      {"alpha", "one"}, {"beta", "two"}, {"gamma", "three"}};
+
+  // Repeated reads promote each key into LRU-K's two slots, driving turnover.
+  // LFU keeps a frequently used key across those runs.
+  constexpr std::array readPattern{"alpha", "alpha", "beta", "beta",
+                                   "beta",  "gamma", "gamma"};
+  constexpr std::size_t sampleSize = 4'096;
+  constexpr std::size_t readsToFillSample = sampleSize - 3;
+  for (std::size_t request = 0; request < readsToFillSample - 1; ++request) {
+    const char *key = readPattern[request % readPattern.size()];
+    REQUIRE(store.get(key) == expected.at(key));
+  }
+  REQUIRE(store.activePolicy() == CachePolicy::LruK);
+  const char *lastKey =
+      readPattern[(readsToFillSample - 1) % readPattern.size()];
+  REQUIRE(store.get(lastKey) == expected.at(lastKey));
+  REQUIRE(store.activePolicy() == CachePolicy::Lfu);
+
+  // Single reads of beta and gamma between repeated reads of alpha now
+  // favor LFU-K, which combines frequency tracking with separate history.
+  constexpr std::array nextPattern{"alpha", "alpha", "beta", "gamma"};
+  for (std::size_t request = 0; request < sampleSize; ++request) {
+    const char *key = nextPattern[request % nextPattern.size()];
+    REQUIRE(store.get(key) == expected.at(key));
+  }
+  REQUIRE(store.activePolicy() == CachePolicy::LfuK);
+  REQUIRE(store.snapshot() == expected);
+}
+
+TEST_CASE("cached KV keeps its active policy when all policies tie",
+          "[storage][cache-policy]") {
+  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 1,
+                      CachePolicy::Auto);
+  const auto startingPolicy = store.activePolicy();
+  store.put("stable", "value");
+
+  for (int request = 0; request < 5'000; ++request)
+    REQUIRE(store.get("stable") == "value");
+
+  REQUIRE(store.activePolicy() == startingPolicy);
+}
+
 TEST_CASE("cached KV writes and restores cannot return stale values",
           "[storage]") {
-  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2);
-  store.put("key", "old");
-  REQUIRE(store.get("key") == "old");
+  for (const auto policy : cachePolicies) {
+    CAPTURE(static_cast<int>(policy));
+    CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2, policy);
+    store.put("key", "old");
+    REQUIRE(store.get("key") == "old");
 
-  store.put("key", "new");
-  REQUIRE(store.get("key") == "new");
+    store.put("key", "new");
+    REQUIRE(store.get("key") == "new");
 
-  store.restore({{"key", "restored"}});
-  REQUIRE(store.get("key") == "restored");
-  REQUIRE(store.erase("key"));
-  REQUIRE_FALSE(store.get("key"));
+    store.put("candidate", "old");
+    store.restore({{"key", "restored"}});
+    REQUIRE(store.get("key") == "restored");
+    REQUIRE_FALSE(store.get("candidate"));
+
+    store.put("candidate", "new");
+    REQUIRE(store.erase("candidate"));
+    REQUIRE_FALSE(store.get("candidate"));
+    REQUIRE(store.erase("key"));
+    REQUIRE_FALSE(store.get("key"));
+  }
 }
 
 TEST_CASE("cached KV rejects a null backing store", "[storage][boundary]") {
