@@ -99,10 +99,11 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   and subsequent TCP reads of the full value can time out.
 - Each RPC opens a new TCP connection. Persistent peer connections and
   connection pooling are outside the current scope.
-- A fixed-size worker pool receives frames with a deadline. Two more workers
-  serve client requests. The queues have limits on connections, client request
-  count, and total queued client bytes. Queueing time counts against the
-  request's timeout, and workers drop expired requests before submitting them.
+- One receive thread uses level-triggered `epoll` on Linux and `poll` on other
+  POSIX systems to assemble frames from multiple connections with deadlines.
+  A fixed-size worker pool dispatches complete frames and hands KV requests to
+  a separate pool. Connection counts and buffered bytes are bounded. Queueing
+  time counts against the request's timeout.
 - Elections do not use PreVote. A node that was partitioned keeps starting
   elections and raising its term; when it reconnects, the higher term forces
   the current leader to step down and triggers an unnecessary election.

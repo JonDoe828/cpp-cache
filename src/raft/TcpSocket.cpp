@@ -204,6 +204,9 @@ int createListener(const Endpoint &endpoint) {
                               address->ai_protocol));
     if (candidate.get() < 0)
       continue;
+    const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
+    if (flags < 0 || ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) < 0)
+      continue;
     int reuse = 1;
     (void)::setsockopt(candidate.get(), SOL_SOCKET, SO_REUSEADDR, &reuse,
                        sizeof(reuse));

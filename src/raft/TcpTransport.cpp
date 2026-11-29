@@ -4,13 +4,24 @@
 #include "TcpSocket.h"
 #include "raft/RaftNode.h"
 
+#include <arpa/inet.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
 #include <poll.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
+#include <new>
 #include <stdexcept>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -25,11 +36,32 @@ constexpr int kClientWorkerCount = 2;
 constexpr std::size_t kMaxPendingConnections = 128;
 constexpr std::size_t kMaxQueuedClientRequests = 16;
 constexpr std::size_t kMaxQueuedClientBytes = tcp::kMaxFrameSize;
-// How long the accept loop waits for a connection before re-checking
-// whether the transport is still running.
-constexpr int kAcceptPollIntervalMillis = 100;
+constexpr std::size_t kMaxInboundFrameBytes =
+    kRaftRpcWorkerCount * tcp::kMaxInstallSnapshotFrameSize;
+constexpr std::size_t kSmallFrameBytes = 4096;
+constexpr std::size_t kReadChunkBytes = 256 * 1024;
+// Check idle connection deadlines and running_ even when no socket is ready.
+constexpr int kReceivePollIntervalMillis = 100;
 // Extra socket timeout for accepted connections on top of the RPC timeout.
 constexpr std::chrono::milliseconds kAcceptedSocketTimeoutMargin{2000};
+
+enum class ReadStatus { Pending, Complete, Failed };
+
+ReadStatus readChunk(int socket, char *data, std::size_t size,
+                     std::size_t &offset) {
+  if (offset == size)
+    return ReadStatus::Complete;
+  const auto received = ::recv(socket, data + offset,
+                               std::min(size - offset, kReadChunkBytes),
+                               MSG_DONTWAIT);
+  if (received > 0) {
+    offset += static_cast<std::size_t>(received);
+    return offset == size ? ReadStatus::Complete : ReadStatus::Pending;
+  }
+  if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+    return ReadStatus::Pending;
+  return ReadStatus::Failed;
+}
 
 } // namespace
 
@@ -61,11 +93,24 @@ void TcpTransport::start() {
     running_.store(false);
     throw std::runtime_error("failed to listen on TCP endpoint");
   }
+#ifdef __linux__
+  epollFd_ = ::epoll_create1(EPOLL_CLOEXEC);
+  epoll_event listener{};
+  listener.events = EPOLLIN;
+  listener.data.fd = listenSocket_;
+  if (epollFd_ < 0 ||
+      ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenSocket_, &listener) != 0) {
+    const int error = errno;
+    stop();
+    throw std::system_error(error, std::generic_category(),
+                            "failed to monitor TCP listener");
+  }
+#endif
   for (int index = 0; index < kRaftRpcWorkerCount; ++index)
     workers_.emplace_back(&TcpTransport::workerLoop, this);
   for (int index = 0; index < kClientWorkerCount; ++index)
     clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
-  acceptThread_ = std::thread(&TcpTransport::acceptLoop, this);
+  receiveThread_ = std::thread(&TcpTransport::receiveLoop, this);
 }
 
 void TcpTransport::stop() {
@@ -77,8 +122,14 @@ void TcpTransport::stop() {
   }
   queueCondition_.notify_all();
   clientQueueCondition_.notify_all();
-  if (acceptThread_.joinable())
-    acceptThread_.join();
+  if (receiveThread_.joinable())
+    receiveThread_.join();
+#ifdef __linux__
+  if (epollFd_ >= 0) {
+    ::close(epollFd_);
+    epollFd_ = -1;
+  }
+#endif
   if (listenSocket_ >= 0) {
     ::close(listenSocket_);
     listenSocket_ = -1;
@@ -98,6 +149,7 @@ void TcpTransport::stop() {
     for (const auto &connection : connections_)
       ::close(connection.socket);
     connections_.clear();
+    inboundFrameBytes_.store(0, std::memory_order_relaxed);
   }
   {
     std::lock_guard<std::mutex> lock(clientQueueMutex_);
@@ -147,36 +199,167 @@ std::optional<std::string> TcpTransport::call(NodeId target, std::uint8_t type,
                            expectedResponse);
 }
 
-void TcpTransport::acceptLoop() {
+void TcpTransport::receiveLoop() {
+  struct PendingConnection {
+    Connection connection;
+    std::array<char, sizeof(std::uint32_t) + 1> header{};
+    std::size_t headerOffset{0};
+    std::size_t payloadOffset{0};
+  };
+  std::unordered_map<int, PendingConnection> pending;
+  const auto frameTimeout = rpcTimeout_ + kAcceptedSocketTimeoutMargin;
+
+  const auto readFrame = [this](PendingConnection &reader) {
+    auto &connection = reader.connection;
+    if (reader.headerOffset < reader.header.size()) {
+      const auto status = readChunk(connection.socket, reader.header.data(),
+                                    reader.header.size(), reader.headerOffset);
+      if (status == ReadStatus::Failed ||
+          reader.headerOffset < sizeof(std::uint32_t))
+        return status;
+      std::uint32_t networkSize;
+      std::memcpy(&networkSize, reader.header.data(), sizeof(networkSize));
+      const auto size = ntohl(networkSize);
+      if (size == 0 || size > tcp::kMaxInstallSnapshotFrameSize)
+        return ReadStatus::Failed;
+      if (status != ReadStatus::Complete)
+        return status;
+      connection.type = static_cast<std::uint8_t>(reader.header.back());
+      if (size > tcp::frameSizeLimit(connection.type))
+        return ReadStatus::Failed;
+      const std::size_t payloadSize = size - 1;
+      // Leave room for small RPCs if large frames use up their buffer budget.
+      constexpr auto smallFrameHeadroom =
+          kSmallFrameBytes * kMaxPendingConnections;
+      const auto limit = kMaxInboundFrameBytes +
+                         (payloadSize <= kSmallFrameBytes ? smallFrameHeadroom
+                                                         : 0);
+      const auto buffered = inboundFrameBytes_.load(std::memory_order_relaxed);
+      if (buffered + payloadSize > limit)
+        return ReadStatus::Failed;
+      if (payloadSize > 0) {
+        connection.payload.reset(new (std::nothrow) char[payloadSize]);
+        if (!connection.payload)
+          return ReadStatus::Failed;
+      }
+      connection.payloadSize = payloadSize;
+      inboundFrameBytes_.fetch_add(payloadSize, std::memory_order_relaxed);
+    }
+    return readChunk(connection.socket, connection.payload.get(),
+                     connection.payloadSize, reader.payloadOffset);
+  };
+
+  const auto finish = [&](auto position, bool complete) {
+    const int socket = position->first;
+    auto &connection = position->second.connection;
+#ifdef __linux__
+    (void)::epoll_ctl(epollFd_, EPOLL_CTL_DEL, socket, nullptr);
+#endif
+    bool queued = false;
+    if (complete) {
+      std::lock_guard<std::mutex> lock(queueMutex_);
+      if (running_.load()) {
+        connections_.push_back(std::move(connection));
+        queued = true;
+      }
+    }
+    if (queued) {
+      queueCondition_.notify_one();
+    } else {
+      ::close(socket);
+      connection.payload.reset();
+      inboundFrameBytes_.fetch_sub(connection.payloadSize,
+                                  std::memory_order_relaxed);
+    }
+    return pending.erase(position);
+  };
+
   while (running_.load()) {
-    pollfd descriptor{listenSocket_, POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, kAcceptPollIntervalMillis);
-    if (ready < 0) {
+#ifdef __linux__
+    std::array<epoll_event, kMaxPendingConnections + 1> events;
+    const int result = ::epoll_wait(epollFd_, events.data(), events.size(),
+                                    kReceivePollIntervalMillis);
+    const int count = result;
+    const auto readySocket = [&](int index) { return events[index].data.fd; };
+#else
+    std::array<pollfd, kMaxPendingConnections + 1> descriptors;
+    int count = 0;
+    descriptors[count++] = {listenSocket_, POLLIN, 0};
+    for (const auto &entry : pending)
+      descriptors[count++] = {entry.first, POLLIN, 0};
+    const int result =
+        ::poll(descriptors.data(), count, kReceivePollIntervalMillis);
+    const auto readySocket = [&](int index) {
+      return descriptors[index].revents ? descriptors[index].fd : -1;
+    };
+#endif
+    if (result < 0) {
       if (errno == EINTR)
         continue;
       break;
     }
-    if (ready == 0 || !running_.load())
+    if (!running_.load())
+      break;
+
+    bool listenerReady = false;
+    for (int index = 0; index < count; ++index) {
+      const int socket = readySocket(index);
+      if (socket == listenSocket_) {
+        listenerReady = true;
+        continue;
+      }
+      const auto position = pending.find(socket);
+      if (position == pending.end())
+        continue;
+      const auto deadline =
+          position->second.connection.acceptedAt + frameTimeout;
+      const auto status = tcp::Deadline::clock::now() < deadline
+                              ? readFrame(position->second)
+                              : ReadStatus::Failed;
+      if (status != ReadStatus::Pending)
+        finish(position, status == ReadStatus::Complete);
+    }
+    const auto now = tcp::Deadline::clock::now();
+    for (auto position = pending.begin(); position != pending.end();) {
+      if (now >= position->second.connection.acceptedAt + frameTimeout)
+        position = finish(position, false);
+      else
+        ++position;
+    }
+
+    // Accept after consuming the batch so a reused fd cannot match an old event.
+    if (!listenerReady)
       continue;
     const int socket = ::accept(listenSocket_, nullptr, nullptr);
     if (socket < 0) {
-      // Never leave the loop: a transient failure such as EMFILE must not
-      // leave the node deaf. Back off so exhausted descriptors do not spin.
-      if (errno != EINTR && errno != ECONNABORTED)
+      if (errno != EINTR && errno != ECONNABORTED && errno != EAGAIN &&
+          errno != EWOULDBLOCK)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
-    const auto acceptedAt = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> lock(queueMutex_);
-      if (!running_.load() || connections_.size() >= kMaxPendingConnections) {
+      const auto waiting = pending.size() + connections_.size();
+      if (!running_.load() || waiting >= kMaxPendingConnections) {
         ::close(socket);
         continue;
       }
-      connections_.push_back({socket, acceptedAt});
     }
-    queueCondition_.notify_one();
+#ifdef __linux__
+    epoll_event reader{};
+    reader.events = EPOLLIN;
+    reader.data.fd = socket;
+    if (::epoll_ctl(epollFd_, EPOLL_CTL_ADD, socket, &reader) != 0) {
+      ::close(socket);
+      continue;
+    }
+#endif
+    auto &connection = pending[socket].connection;
+    connection.socket = socket;
+    connection.acceptedAt = tcp::Deadline::clock::now();
   }
+  while (!pending.empty())
+    finish(pending.begin(), false);
 }
 
 void TcpTransport::workerLoop() {
@@ -188,11 +371,14 @@ void TcpTransport::workerLoop() {
           lock, [&] { return !running_.load() || !connections_.empty(); });
       if (!running_.load())
         return;
-      connection = connections_.front();
+      connection = std::move(connections_.front());
       connections_.pop_front();
     }
     if (!handleConnection(connection))
       ::close(connection.socket);
+    connection.payload.reset();
+    inboundFrameBytes_.fetch_sub(connection.payloadSize,
+                                std::memory_order_relaxed);
   }
 }
 
@@ -220,14 +406,17 @@ bool TcpTransport::handleConnection(const Connection &connection) {
     const int socket = connection.socket;
     const auto frameDeadline =
         connection.acceptedAt + rpcTimeout_ + kAcceptedSocketTimeoutMargin;
-    auto frame = tcp::receiveFrame(socket, frameDeadline);
-    if (!frame)
+    if (tcp::Deadline::clock::now() >= frameDeadline)
       return false;
-    if (frame->first == tcp::kClientRequest) {
-      auto request = tcp::decodeClientRequest(frame->second);
+    const auto payload = connection.payload
+                             ? std::string_view(connection.payload.get(),
+                                                connection.payloadSize)
+                             : std::string_view{};
+    if (connection.type == tcp::kClientRequest) {
+      auto request = tcp::decodeClientRequest(payload);
       const auto deadline = connection.acceptedAt +
                             std::chrono::milliseconds(request.timeoutMillis);
-      const std::size_t wireBytes = frame->second.size();
+      const std::size_t wireBytes = payload.size();
       {
         std::lock_guard<std::mutex> lock(clientQueueMutex_);
         if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||
@@ -242,24 +431,24 @@ bool TcpTransport::handleConnection(const Connection &connection) {
       clientQueueCondition_.notify_one();
       return true;
     }
-    switch (frame->first) {
+    switch (connection.type) {
     case tcp::kRequestVote: {
       const auto response =
-          node_->handleRequestVote(tcp::decodeRequestVote(frame->second));
+          node_->handleRequestVote(tcp::decodeRequestVote(payload));
       (void)tcp::sendFrame(socket, tcp::kRequestVoteResponse,
                            tcp::encode(response), frameDeadline);
       break;
     }
     case tcp::kAppendEntries: {
       const auto response =
-          node_->handleAppendEntries(tcp::decodeAppendEntries(frame->second));
+          node_->handleAppendEntries(tcp::decodeAppendEntries(payload));
       (void)tcp::sendFrame(socket, tcp::kAppendEntriesResponse,
                            tcp::encode(response), frameDeadline);
       break;
     }
     case tcp::kInstallSnapshot: {
       const auto response = node_->handleInstallSnapshot(
-          tcp::decodeInstallSnapshot(frame->second));
+          tcp::decodeInstallSnapshot(payload));
       (void)tcp::sendFrame(socket, tcp::kInstallSnapshotResponse,
                            tcp::encode(response), frameDeadline);
       break;

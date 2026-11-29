@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -21,7 +22,7 @@ namespace cppcache::raft {
 class RaftNode;
 
 // IRaftTransport over TCP, and the server side that feeds inbound RPCs and
-// client requests to the attached RaftNode. Runs one accept thread, a pool of
+// client requests to the attached RaftNode. Runs one receive thread, a pool of
 // Raft RPC workers and a smaller pool of client-request workers.
 class TcpTransport final : public IRaftTransport {
 public:
@@ -47,6 +48,9 @@ private:
   struct Connection {
     int socket{-1};
     std::chrono::steady_clock::time_point acceptedAt;
+    std::uint8_t type{0};
+    std::unique_ptr<char[]> payload;
+    std::size_t payloadSize{0};
   };
 
   struct ClientConnection {
@@ -60,7 +64,7 @@ private:
   std::optional<std::string> call(NodeId target, std::uint8_t type,
                                   const std::string &payload,
                                   std::uint8_t expectedResponse);
-  void acceptLoop();
+  void receiveLoop();
   void workerLoop();
   void clientWorkerLoop();
   bool handleConnection(const Connection &connection);
@@ -74,11 +78,15 @@ private:
 
   std::atomic<bool> running_{false};
   int listenSocket_{-1};
-  std::thread acceptThread_;
+#ifdef __linux__
+  int epollFd_{-1};
+#endif
+  std::thread receiveThread_;
   std::vector<std::thread> workers_;
   std::mutex queueMutex_;
   std::condition_variable queueCondition_;
   std::deque<Connection> connections_;
+  std::atomic<std::size_t> inboundFrameBytes_{0};
 
   std::vector<std::thread> clientWorkers_;
   std::mutex clientQueueMutex_;

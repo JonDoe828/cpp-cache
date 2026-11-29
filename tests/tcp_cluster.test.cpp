@@ -194,6 +194,72 @@ public:
 
 } // namespace
 
+TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
+          "[raft][tcp][integration]") {
+  const Endpoint endpoint{"127.0.0.1", availablePort()};
+  RaftNode follower(
+      2, {1}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  TcpTransport receiver(2, endpoint, {});
+  receiver.attach(&follower);
+  receiver.start();
+
+  const auto payload = tcp::encode(
+      cppcache::raft::AppendEntriesRequest{1, 1, 0, 0, {}, 0});
+  const auto networkSize = htonl(static_cast<std::uint32_t>(payload.size() + 1));
+  std::string frame(reinterpret_cast<const char *>(&networkSize),
+                    sizeof(networkSize));
+  frame.push_back(static_cast<char>(tcp::kAppendEntries));
+  const auto prefixSize = frame.size();
+  frame += payload;
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(endpoint.port);
+  const std::array<LoopbackSocket, 4> pending;
+  const std::array fragmentSizes{sizeof(networkSize) - 1, prefixSize + 1,
+                                 sizeof(networkSize) - 1, prefixSize + 1};
+  for (std::size_t index = 0; index < pending.size(); ++index) {
+    const int socket = pending[index].get();
+    REQUIRE(::connect(socket, reinterpret_cast<sockaddr *>(&address),
+                      sizeof(address)) == 0);
+    REQUIRE(::send(socket, frame.data(), fragmentSizes[index], MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(fragmentSizes[index]));
+  }
+
+  // The complete heartbeat must get a reply while the fragments stay open.
+  const auto heartbeat =
+      tcp::callEndpoint(endpoint, 600ms, tcp::kAppendEntries, payload,
+                        tcp::kAppendEntriesResponse);
+  REQUIRE(heartbeat);
+  CHECK(tcp::decodeAppendEntriesResponse(*heartbeat).success);
+
+  const auto deadline = tcp::Deadline::clock::now() + 600ms;
+  for (std::size_t index = 0; index < pending.size(); ++index) {
+    const int socket = pending[index].get();
+    const auto remaining = frame.size() - fragmentSizes[index];
+    REQUIRE(::send(socket, frame.data() + fragmentSizes[index], remaining,
+                   MSG_NOSIGNAL) == static_cast<ssize_t>(remaining));
+    REQUIRE(::shutdown(socket, SHUT_WR) == 0);
+    const auto response = tcp::receiveFrame(socket, deadline);
+    REQUIRE(response);
+    REQUIRE(response->first == tcp::kAppendEntriesResponse);
+    CHECK(tcp::decodeAppendEntriesResponse(response->second).success);
+  }
+
+  const LoopbackSocket oversized;
+  REQUIRE(::connect(oversized.get(), reinterpret_cast<sockaddr *>(&address),
+                    sizeof(address)) == 0);
+  const auto oversizedLength = htonl(tcp::kMaxInstallSnapshotFrameSize + 1);
+  REQUIRE(::send(oversized.get(), &oversizedLength, sizeof(oversizedLength),
+                 MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(oversizedLength)));
+  pollfd rejected{oversized.get(), POLLIN, 0};
+  REQUIRE(::poll(&rejected, 1, 600) == 1);
+  char byte;
+  CHECK(::recv(oversized.get(), &byte, sizeof(byte), MSG_DONTWAIT) == 0);
+}
+
 TEST_CASE("TCP queue bounds requests and discards expired writes",
           "[raft][tcp][integration]") {
   const Endpoint endpoint{"127.0.0.1", availablePort()};
