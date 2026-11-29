@@ -7,6 +7,8 @@
 #include "cache/LfuCache.h"
 #include "cache/LruCache.h"
 
+#include <catch2/catch_test_macros.hpp>
+
 #include <array>
 #include <cstdint>
 #include <iomanip>
@@ -113,10 +115,8 @@ void printResults(const ScenarioConfig &config,
   std::cout << "Cache capacity: " << config.capacity << "\n";
 
   for (const Result &result : results) {
-    const double hitRate = result.gets == 0
-                               ? 0.0
-                               : 100.0 * static_cast<double>(result.hits) /
-                                     static_cast<double>(result.gets);
+    const double hitRate = 100.0 * static_cast<double>(result.hits) /
+                           static_cast<double>(result.gets);
     std::cout << result.name << " - hit rate: " << std::fixed
               << std::setprecision(2) << hitRate << "% (" << result.hits << "/"
               << result.gets << ")\n";
@@ -156,14 +156,20 @@ void runScenario(const ScenarioConfig &config, MakeNextOperation makeNextOp) {
         }
       }
     }
+    CAPTURE(entry.name);
+    REQUIRE(result.gets > 0);
+    if (!results.empty())
+      REQUIRE(result.gets == results.front().gets);
     results.push_back(result);
   }
 
   printResults(config, results);
 }
 
+} // namespace
+
 // 70% of accesses go to a small hot set, 30% to a large cold set; 30% puts.
-void runHotKeys() {
+TEST_CASE("Cache hit rate: hot keys", "[benchmark][cache]") {
   constexpr int kHotKeys = 20;
   constexpr int kColdKeys = 5000;
   constexpr int kPutPercent = 30;
@@ -191,7 +197,7 @@ void runHotKeys() {
 
 // Cyclic scan over a loop larger than the cache, mixed with random jumps
 // inside the loop and accesses outside it; 20% puts.
-void runLoopScan() {
+TEST_CASE("Cache hit rate: loop scan", "[benchmark][cache]") {
   constexpr int kLoopSize = 500;
   constexpr int kPutPercent = 20;
 
@@ -223,7 +229,7 @@ void runLoopScan() {
 }
 
 // Five equal phases with different access patterns and put ratios.
-void runWorkloadShift() {
+TEST_CASE("Cache hit rate: workload shift", "[benchmark][cache]") {
   constexpr int kOperations = 80000;
   constexpr int kPhaseLength = kOperations / 5;
   constexpr int kLocalityStride = 800;
@@ -274,13 +280,4 @@ void runWorkloadShift() {
       return Operation{key, isPut};
     };
   });
-}
-
-} // namespace
-
-int main() {
-  runHotKeys();
-  runLoopScan();
-  runWorkloadShift();
-  return 0;
 }

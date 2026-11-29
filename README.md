@@ -376,6 +376,10 @@ readback after overwrites and confirmed keys were absent after deletes.
 
 ## Reproducible Raft Benchmark
 
+The benchmark sources live in `tests/benchmarks/` and use Catch2. Use
+`--list-tests` to see available scenarios. Run the benchmarks on demand to
+measure performance separately from the correctness suite in CTest.
+
 The benchmark exercises a three-node cluster in one process. Sequential write
 throughput includes Raft replication, majority commit, state-machine apply, and
 snapshot compaction. It uses `InProcessTransport` and `MemoryRaftStorage`, so it

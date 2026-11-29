@@ -5,14 +5,16 @@
 #include "storage/InMemoryKvStore.h"
 #include "storage/KvStateMachine.h"
 
+#include <catch2/catch_session.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/internal/catch_clara.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <exception>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -46,6 +48,8 @@ struct Options {
   std::size_t rounds{5};
   std::size_t failovers{7};
 };
+
+Options benchmarkOptions;
 
 bool waitUntil(const std::function<bool()> &condition,
                std::chrono::milliseconds timeout = 3s) {
@@ -110,41 +114,23 @@ private:
   std::unordered_map<NodeId, std::unique_ptr<RaftNode>> nodes_;
 };
 
-std::size_t parsePositiveCount(std::string_view text,
-                               std::string_view optionName) {
-  std::size_t value = 0;
-  const char *begin = text.data();
-  const char *end = begin + text.size();
-  const auto [position, error] = std::from_chars(begin, end, value);
-  if (error != std::errc{} || position != end || value == 0)
-    throw std::invalid_argument(std::string(optionName) +
-                                " must be a positive integer");
-  return value;
-}
-
-Options parseOptions(int argc, char **argv) {
-  Options options;
-  for (int index = 1; index < argc; ++index) {
-    const std::string_view option = argv[index];
-    if (option == "--help") {
-      std::cout << "Usage: raft_benchmark [--operations N] [--rounds N] "
-                   "[--failovers N]\n";
-      std::exit(0);
-    }
-    if (index + 1 >= argc)
-      throw std::invalid_argument(std::string(option) + " requires a value");
-
-    const std::string_view value = argv[++index];
-    if (option == "--operations")
-      options.operations = parsePositiveCount(value, option);
-    else if (option == "--rounds")
-      options.rounds = parsePositiveCount(value, option);
-    else if (option == "--failovers")
-      options.failovers = parsePositiveCount(value, option);
-    else
-      throw std::invalid_argument("unknown option: " + std::string(option));
-  }
-  return options;
+Catch::Clara::Opt positiveCountOption(std::size_t &destination,
+                                      const char *name,
+                                      const char *description) {
+  using Catch::Clara::ParseResultType;
+  using Catch::Clara::ParserResult;
+  const auto parse = [&destination, name](const std::string &text) {
+    std::size_t value = 0;
+    const char *end = text.data() + text.size();
+    const auto [position, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc{} || position != end || value == 0)
+      return ParserResult::runtimeError(std::string(name) +
+                                        " must be a positive integer");
+    destination = value;
+    return ParserResult::ok(ParseResultType::Matched);
+  };
+  return Catch::Clara::Opt(Catch::Clara::accept_many, parse,
+                           "N")[name](description);
 }
 
 NodeId waitForLeader(const ThreeNodeCluster &cluster,
@@ -243,37 +229,44 @@ void printSamples(std::string_view label, const std::vector<double> &samples,
             << "  p95: " << percentile(samples, 0.95) << ' ' << unit << '\n';
 }
 
+TEST_CASE("Raft write throughput and leader failover", "[benchmark][raft]") {
+  std::cout << std::fixed << std::setprecision(2) << "configuration\n"
+            << "  nodes: 3\n"
+            << "  transport: in-process\n"
+            << "  storage: memory\n"
+            << "  election timeout: 300-600 ms\n"
+            << "  snapshot threshold: 1000 entries\n"
+            << "  operations per throughput round: "
+            << benchmarkOptions.operations << "\n\n";
+
+  std::vector<double> throughputSamples;
+  throughputSamples.reserve(benchmarkOptions.rounds);
+  for (std::size_t round = 0; round < benchmarkOptions.rounds; ++round)
+    throughputSamples.push_back(
+        runThroughputRound(benchmarkOptions.operations));
+  printSamples("sequential committed write throughput", throughputSamples,
+               "ops/s");
+
+  std::cout << '\n';
+  std::vector<double> failoverSamples;
+  failoverSamples.reserve(benchmarkOptions.failovers);
+  for (std::size_t round = 0; round < benchmarkOptions.failovers; ++round)
+    failoverSamples.push_back(runFailoverRound(round));
+  printSamples("leader isolation to replacement write commit", failoverSamples,
+               "ms");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-  try {
-    const Options options = parseOptions(argc, argv);
-    std::cout << std::fixed << std::setprecision(2) << "configuration\n"
-              << "  nodes: 3\n"
-              << "  transport: in-process\n"
-              << "  storage: memory\n"
-              << "  election timeout: 300-600 ms\n"
-              << "  snapshot threshold: 1000 entries\n"
-              << "  operations per throughput round: " << options.operations
-              << "\n\n";
-
-    std::vector<double> throughputSamples;
-    throughputSamples.reserve(options.rounds);
-    for (std::size_t round = 0; round < options.rounds; ++round)
-      throughputSamples.push_back(runThroughputRound(options.operations));
-    printSamples("sequential committed write throughput", throughputSamples,
-                 "ops/s");
-
-    std::cout << '\n';
-    std::vector<double> failoverSamples;
-    failoverSamples.reserve(options.failovers);
-    for (std::size_t round = 0; round < options.failovers; ++round)
-      failoverSamples.push_back(runFailoverRound(round));
-    printSamples("leader isolation to replacement write commit",
-                 failoverSamples, "ms");
-  } catch (const std::exception &error) {
-    std::cerr << "benchmark failed: " << error.what() << '\n';
-    return 1;
-  }
-  return 0;
+  Catch::Session session;
+  session.cli(
+      session.cli() |
+      positiveCountOption(benchmarkOptions.operations, "--operations",
+                          "Writes per throughput round (default: 2000)") |
+      positiveCountOption(benchmarkOptions.rounds, "--rounds",
+                          "Throughput rounds (default: 5)") |
+      positiveCountOption(benchmarkOptions.failovers, "--failovers",
+                          "Failover rounds (default: 7)"));
+  return session.run(argc, argv);
 }

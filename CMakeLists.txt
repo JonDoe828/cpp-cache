@@ -96,19 +96,7 @@ set_warnings(cpp_cache_cli)
 
 option(CPP_CACHE_BUILD_BENCHMARKS "Build benchmark executables" OFF)
 
-if(CPP_CACHE_BUILD_BENCHMARKS)
-  add_executable(cache_policy_benchmark
-    benchmarks/cache_policy_benchmark.cpp
-  )
-  target_link_libraries(cache_policy_benchmark PRIVATE cppcache::cache)
-  set_warnings(cache_policy_benchmark)
-
-  add_executable(raft_benchmark benchmarks/raft_benchmark.cpp)
-  target_link_libraries(raft_benchmark PRIVATE cppcache::raft)
-  set_warnings(raft_benchmark)
-endif()
-
-if(BUILD_TESTING)
+if(BUILD_TESTING OR CPP_CACHE_BUILD_BENCHMARKS)
   include(FetchContent)
 
   FetchContent_Declare(
@@ -118,22 +106,35 @@ if(BUILD_TESTING)
   )
 
   FetchContent_MakeAvailable(Catch2)
+
+  function(add_cpp_cache_catch_executable target source project_library catch_library)
+    add_executable(${target} ${source})
+    if(NOT CATCH_CONFIG_COUNTER AND NOT CATCH_CONFIG_NO_COUNTER)
+      # Use line numbers for test names under Clang's pedantic checks.
+      target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_COUNTER)
+    endif()
+    target_link_libraries(${target} PRIVATE ${project_library} ${catch_library})
+    set_warnings(${target})
+  endfunction()
+endif()
+
+if(CPP_CACHE_BUILD_BENCHMARKS)
+  add_cpp_cache_catch_executable(cache_policy_benchmark
+    tests/benchmarks/cache_policy_benchmark.test.cpp cppcache::cache
+    Catch2::Catch2WithMain)
+  add_cpp_cache_catch_executable(raft_benchmark
+    tests/benchmarks/raft_benchmark.test.cpp cppcache::raft Catch2::Catch2)
+endif()
+
+if(BUILD_TESTING)
   list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
   include(Catch)
 
   add_custom_target(tests)
 
   function(add_cpp_cache_test test_target test_source project_library)
-    add_executable(${test_target} ${test_source})
-    if(NOT CATCH_CONFIG_COUNTER AND NOT CATCH_CONFIG_NO_COUNTER)
-      # Use line numbers for test names under Clang's pedantic checks.
-      target_compile_definitions(${test_target} PRIVATE CATCH_CONFIG_NO_COUNTER)
-    endif()
-    target_link_libraries(${test_target} PRIVATE
-      ${project_library}
-      Catch2::Catch2WithMain
-    )
-    set_warnings(${test_target})
+    add_cpp_cache_catch_executable(${test_target} ${test_source}
+      ${project_library} Catch2::Catch2WithMain)
     catch_discover_tests(${test_target} DISCOVERY_MODE PRE_TEST)
     add_dependencies(tests ${test_target})
   endfunction()
