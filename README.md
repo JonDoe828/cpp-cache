@@ -77,8 +77,8 @@ flowchart LR
   snapshots both data and deduplication state.
 - `RaftCore` implements elections, log consistency, majority commit, conflict
   repair, persistence, and snapshot compaction/installation.
-- `RaftNode` runs election and heartbeat timers, applies committed commands, and
-  serves quorum-confirmed reads.
+- `RaftNode` requests votes and replicates logs independently to each peer,
+  applies committed commands, and serves quorum-confirmed reads.
 - `TcpTransport` accepts bounded, length-prefixed Raft and client RPC over TCP.
 - `TcpKvClient` discovers the current leader and exposes the client-side KV API.
 - `FileRaftStorage` atomically replaces and synchronizes durable Raft state.
@@ -94,6 +94,9 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   across multiple Raft groups.
 - Request deduplication tracks the 4096 most recently applied clients. Requests
   from an evicted client are no longer guaranteed to be recognized as retries.
+- TCP client replies have a 64 MiB frame limit. Repeated appends can create a
+  value too large to return. Such an append can commit before the reply fails,
+  and subsequent TCP reads of the full value can time out.
 - Each RPC opens a new TCP connection. Persistent peer connections and
   connection pooling are outside the current scope.
 - A fixed-size worker pool receives frames with a deadline. Two more workers
@@ -110,9 +113,8 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   another `snapshotThreshold` entries. The file store still has a retained-log
   limit of one million entries.
 - Snapshots are taken synchronously on the apply path every `snapshotThreshold`
-  entries. Encoding 1M small keys (24 MiB) takes about 0.5 s, longer than the
-  default election timeout, so compaction at that size triggers elections (see
-  the measurements below).
+  entries. In the 2026-11-14 run below, encoding one million small keys
+  (24 MiB) took about 0.5 s, and compaction triggered elections.
 - The Raft log stores `KvCommand` values directly instead of opaque bytes, and
   the leader's no-op entry is a `KvOperation`. This avoids one encoding layer,
   but `raft_lib` can only replicate this KV state machine.
@@ -138,34 +140,30 @@ on every change.
   segments. Recovery must scan segments and discard a partially written tail.
   Group commit, which fsyncs a batch of client writes at once, is the next step
   after that.
-- **What it costs:** every committed write triggers four full-state saves
-  across a three-node cluster: two on the leader, which also persists the
-  commit index, and one on each follower. The published benchmark uses
-  `MemoryRaftStorage`; with `FileRaftStorage` the same cluster commits about 26
-  writes per second, and even in memory the cost grows with the stored data
-  (see the measurements below).
+- **What it costs:** the leader saves both the new log entry and subsequent
+  changes to the commit index. Followers persist their own changes to the log
+  and commit index. The published benchmark uses `MemoryRaftStorage`. An
+  earlier local run with `FileRaftStorage` measured about 26 writes per second.
 
-### Serial RPC fan-out vs. per-peer replication
+### Parallel Voting and Replication
 
-`RaftNode` contacts peers one after another during elections and replication.
-Each call can block for up to the RPC timeout.
+The candidate sends `RequestVote` to its peers in parallel and becomes leader
+as soon as it receives a majority of votes. Vote requests use separate
+workers so a replication RPC from an earlier term can finish independently.
+A reply with a higher term still makes the node step down.
 
-- **Current approach:** a single thread owns replication, so `nextIndex` and
-  `matchIndex` updates for a peer are naturally ordered and easy to reason
-  about. The cost is that one slow or unreachable peer delays heartbeats to
-  healthy peers, which inflates failover time and can cause spurious elections.
-  It also delays every write: with one follower timing out on each call
-  instead of failing fast, writes drop to about 2 per second (see the
-  measurements below).
-- **Lightweight parallel fan-out:** issue the per-peer calls concurrently and
-  wait for all of them. `RaftCore` is already internally synchronized, so this
-  is a small change, but each round still waits for the slowest peer.
-- **Per-peer replicators:** give each peer a dedicated replication loop that is
-  woken by new entries or the heartbeat timer, with at most one in-flight RPC
-  per peer. Clients wait on a commit-index condition variable instead of
-  polling. This decouples peers completely and is the design used by
-  production Raft libraries, at the cost of a substantially more complex
-  threading model.
+Each configured follower has one worker with at most one replication RPC in
+flight. New writes, reads, and heartbeats wake the workers. Each follower can
+advance its own `nextIndex` and `matchIndex` independently. Once a majority
+has replicated a write and the leader applies it, the waiting client can
+return while slower followers continue catching up.
+
+Reads use a ReadIndex-style check on the leader. Each read needs fresh
+acknowledgements from a majority in the current term. The leader also needs a
+committed entry from that term and applies the committed log before reading the
+state machine. Each AppendEntries RPC records the latest round at dispatch,
+including during log catch-up. Its reply can count toward several concurrent
+reads that had already requested confirmation by that point.
 
 ### Measured cost of these simplifications
 
@@ -181,8 +179,19 @@ compared across hosts.
 | One `FileRaftStorage::save` | about 9 ms with an empty snapshot, about 60 ms with a 60 MiB snapshot |
 | Sequential writes with `MemoryRaftStorage` and 100k / 400k / 1M small keys stored (`snapshotThreshold` 100) | about 590 / 90 / 40 writes/s |
 | 300 writes with 1M keys stored | 8 to 11 elections; none, and about 80 writes/s, with compaction disabled |
-| One follower unreachable: calls fail at once vs. block for the 300 ms RPC timeout (simulated) | about 50,000 vs. 2 writes/s, p50 600 ms |
+| Earlier serial replication, one unreachable follower whose calls either failed immediately or hit the 300 ms RPC timeout (simulated) | about 50,000 vs. 2 writes/s, p50 600 ms |
 | Single-threaded reads, `CachedKvStore` vs. bare `InMemoryKvStore` | about 2 vs. 6 million/s with uniform keys; 10 vs. 15 million/s with 90% of reads on 512 hot keys |
+
+Two separate local checks measured the effect of sharing the TCP request
+deadline and reducing copies during snapshot encoding.
+
+| Scenario | Before | After |
+| --- | ---: | ---: |
+| Client read with a 200 ms budget and three nonresponding loopback endpoints | 954–962 ms | about 201 ms |
+| Snapshot encoding, 400,000 synthetic keys and 100 client records, median of five runs with GCC `-O3` | 376.6 ms | 217.1 ms |
+
+Both reads and writes timed out in about 201 ms after the deadline change.
+The snapshot encoder produced identical bytes before and after the change.
 
 ## Bugs Found and Fixed
 
@@ -336,6 +345,35 @@ An undefined-behaviour report fails the test instead of only printing. This
 option cannot be combined with `CPP_CACHE_ENABLE_TSAN`. CI runs the Release,
 ThreadSanitizer, and AddressSanitizer builds as three separate jobs.
 
+### Local Verification
+
+The latest local WSL2 run on 2026-11-29 passed the full CTest suite in each
+configuration.
+
+| Configuration | Compiler | Passed |
+| --- | --- | ---: |
+| Release | GCC 13.3.0 | 111/111 |
+| Debug with ASan/UBSan | Clang 18.1.3 | 111/111 |
+| Debug with TSan | GCC 13.3.0 | 111/111 |
+
+The parallel replication regression holds one follower's AppendEntries
+request open while the leader commits through the other follower. It checks
+that a new read times out without a fresh quorum, retries when a reply is
+lost, and returns when a fresh quorum becomes available. A separate test
+checks that the leader ignores an older reply for a new read and accepts the
+next fresh acknowledgement while the follower is still catching up.
+
+The parallel voting regression holds one follower's RequestVote RPC open
+while the candidate wins the election and commits a write through the other
+follower. A delayed vote reply with a higher term then makes it step down.
+
+A clean Clang 18.1.3 Release build also built the node, CLI, and both
+benchmarks. Four single-node loopback smoke runs used the real node and CLI
+with file-backed Raft state and a main cache capacity of 2. Across 24,562
+successful batch reads, `auto` selected LFU-K and ARC-K on separate traces,
+and both policies also worked when explicitly pinned. The runs checked
+readback after overwrites and confirmed keys were absent after deletes.
+
 ## Reproducible Raft Benchmark
 
 The benchmark exercises a three-node cluster in one process. Sequential write
@@ -354,16 +392,19 @@ cmake --build build-release --target raft_benchmark -j2
 The cache-policy workload comparison is a separate executable; see
 [Cache Policy Benchmark](#cache-policy-benchmark).
 
-Example result measured on 2026-08-21 in a local WSL2 environment with GCC
-13.3.0:
+These builds were measured on the same WSL2 host on
+2026-11-29 with Clang 18.1.3 in Release mode. Each run used five rounds of
+2,000 writes and seven failovers.
 
-| Metric | Samples | p50 | p95 |
-| --- | ---: | ---: | ---: |
-| Sequential committed writes | 5 x 2000 operations | 8,491 ops/s | 8,556 ops/s |
-| Leader isolation to replacement write commit | 7 failovers | 444.54 ms | 564.64 ms |
+| RPC dispatch | Write throughput p50 | Write throughput p95 | Failover p50 | Failover p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Serial voting and replication | 7,945.18 ops/s | 8,050.18 ops/s | 392.91 ms | 584.84 ms |
+| Serial voting, parallel replication | 6,706.90 ops/s | 6,843.87 ops/s | 465.47 ms | 575.54 ms |
+| Parallel voting and replication | 6,777.36 ops/s | 7,098.06 ops/s | 362.82 ms | 536.26 ms |
 
-Results depend on the host and scheduler. The executable prints every sample so
-the summary can be checked rather than inferred from a single run.
+Results depend on the host and scheduler. The executable prints each sample.
+The regressions in [Local Verification](#local-verification) check progress
+with a slow peer during elections and replication.
 
 ## Cache Policy Benchmark
 
@@ -395,11 +436,39 @@ The Raft service fills its local cache on read misses and limits K history to
 the main capacity. Measure the service with your own workload to compare
 end-to-end throughput and latency, including network and replication costs.
 
+### Read-through Cache Measurements
+
+A separate in-process check used the same fixed-seed workloads with
+`CachedKvStore`, preloaded the backing store with all scenario keys, and
+counted a hit when a read skipped the backing store. The K candidate histories
+had the same capacity as the main cache.
+
+| Workload | Main capacity | LRU | LFU | ARC | LRU-K | LFU-K | ARC-K | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot keys | 20 | 42.76% | 40.52% | 52.42% | 65.15% | 65.12% | 65.13% | 65.13% |
+| Loop scan | 50 | 4.54% | 4.73% | 5.13% | 11.40% | 11.90% | 11.73% | 11.34% |
+| Workload shift | 30 | 50.41% | 40.82% | 50.77% | 54.26% | 50.63% | 54.36% | 53.91% |
+
+With a main capacity of 2 and an empty cache, reading `A A A B B C C B`
+produced five hits with ARC and four with ARC-K. This trace is one reason
+the selector keeps the original policies as candidates.
+
+A single-threaded timing check on WSL2 with GCC 13.3.0 in Release mode used
+8,192 preloaded one-byte values, uniform key selection, and a main capacity
+of 1,024. Each mode ran 24 groups of 4,096 reads. Auto replays all six
+policies while holding the local store lock on the read that fills a sample.
+
+| Mode | Other reads (median) | Every 4,096th read (median) | Every 4,096th read (max) |
+| --- | ---: | ---: | ---: |
+| Fixed LRU-K | 253 ns | 251 ns | 401 ns |
+| Auto | 269 ns | 3.06 ms | 3.40 ms |
+
 ## Run a Three-Node Cluster
 
 Each node defaults to `--cache-policy auto` and starts with LRU-K. It collects
-4,096 local operations per sample and evaluates LRU, LFU, ARC, LRU-K, LFU-K,
-and ARC-K on the read that fills the sample or the next successful read.
+4,096 operations per sample, counting reads that find a value, writes, and
+deletes. It evaluates LRU, LFU, ARC, LRU-K, LFU-K, and ARC-K on the read that
+fills the sample or the next read that finds a value.
 A node switches only when another policy earns more read hits in the replay.
 Ties keep the active policy. A newly selected cache warms up as requests arrive.
 Each node logs its active policy and replicates the same KV data.

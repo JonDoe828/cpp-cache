@@ -96,13 +96,13 @@ TEST_CASE("Raft commits an entry only after majority replication",
   REQUIRE(request);
   auto response = follower.handleAppendEntries(*request);
   REQUIRE_FALSE(response.success);
-  leader.recordAppendEntriesResponse(2, response);
+  leader.recordAppendEntriesResponse(2, *request, response);
 
   request = leader.makeAppendEntries(2);
   REQUIRE(request);
   response = follower.handleAppendEntries(*request);
   REQUIRE(response.success);
-  leader.recordAppendEntriesResponse(2, response);
+  leader.recordAppendEntriesResponse(2, *request, response);
   REQUIRE(leader.commitIndex() == 2);
 
   const auto heartbeat = leader.makeAppendEntries(2);
@@ -116,6 +116,66 @@ TEST_CASE("Raft commits an entry only after majority replication",
   REQUIRE(followerCommitted.size() == 2);
   REQUIRE(leaderCommitted.back().command.value == "value");
   REQUIRE(followerCommitted.back().command.value == "value");
+}
+
+TEST_CASE("Raft ignores replication hints from a previous leadership term",
+          "[raft][replication][regression]") {
+  RaftCore first(1, {2, 3, 4, 5}, std::make_shared<MemoryRaftStorage>());
+  RaftCore peer(2, {1, 3, 4, 5}, std::make_shared<MemoryRaftStorage>());
+  RaftCore replacement(3, {1, 2, 4, 5}, std::make_shared<MemoryRaftStorage>());
+  RaftCore fourth(4, {1, 2, 3, 5}, std::make_shared<MemoryRaftStorage>());
+  RaftCore fifth(5, {1, 2, 3, 4}, std::make_shared<MemoryRaftStorage>());
+
+  const auto firstElection = first.startElection();
+  first.recordVote(2, peer.handleRequestVote(firstElection));
+  REQUIRE(first.recordVote(3, replacement.handleRequestVote(firstElection)));
+  for (std::uint64_t id = 1; id <= 4; ++id)
+    REQUIRE(first.append(command("uncommitted", id)));
+
+  auto probe = first.makeAppendEntries(2);
+  REQUIRE(probe);
+  first.recordAppendEntriesResponse(2, *probe, peer.handleAppendEntries(*probe));
+  const auto suffix = first.makeAppendEntries(2);
+  REQUIRE(suffix);
+  const auto accepted = peer.handleAppendEntries(*suffix);
+  REQUIRE(accepted.success);
+  first.recordAppendEntriesResponse(2, *suffix, accepted);
+  const auto oldRequest = first.makeAppendEntries(2);
+  REQUIRE(oldRequest);
+
+  // The other three nodes elect a leader without the uncommitted suffix.
+  const auto replacementElection = replacement.startElection();
+  replacement.recordVote(4, fourth.handleRequestVote(replacementElection));
+  REQUIRE(replacement.recordVote(5, fifth.handleRequestVote(replacementElection)));
+  probe = replacement.makeAppendEntries(1);
+  REQUIRE(probe);
+  replacement.recordAppendEntriesResponse(1, *probe,
+                                          first.handleAppendEntries(*probe));
+  const auto shorterLog = replacement.makeAppendEntries(1);
+  REQUIRE(shorterLog);
+  REQUIRE(first.handleAppendEntries(*shorterLog).success);
+
+  const auto newElection = first.startElection();
+  first.recordVote(2, peer.handleRequestVote(newElection));
+  REQUIRE(first.recordVote(3, replacement.handleRequestVote(newElection)));
+  const auto currentRequest = first.makeAppendEntries(2);
+  REQUIRE(currentRequest);
+
+  const auto delayed = peer.handleAppendEntries(*oldRequest);
+  REQUIRE_FALSE(delayed.success);
+  REQUIRE(delayed.term == newElection.term);
+  REQUIRE(delayed.nextIndexHint > first.lastLogIndex() + 1);
+  first.recordAppendEntriesResponse(2, *oldRequest, delayed);
+
+  const auto nextRequest = first.makeAppendEntries(2);
+  REQUIRE(nextRequest);
+  REQUIRE(nextRequest->previousLogIndex == currentRequest->previousLogIndex);
+
+  const auto higherTerm = peer.startElection().term;
+  first.recordAppendEntriesResponse(2, *oldRequest,
+                                    peer.handleAppendEntries(*oldRequest));
+  REQUIRE(first.currentTerm() == higherTerm);
+  REQUIRE(first.role() == Role::Follower);
 }
 
 TEST_CASE("Raft does not build replication requests after leader step-down",
@@ -143,9 +203,11 @@ TEST_CASE("Raft splits AppendEntries into bounded batches",
 
   // Index 1 is the leader's no-op; the first probe is rejected and moves
   // nextIndex back to the start of the log.
-  auto response = follower.handleAppendEntries(*leader.makeAppendEntries(2));
+  const auto firstProbe = leader.makeAppendEntries(2);
+  REQUIRE(firstProbe);
+  auto response = follower.handleAppendEntries(*firstProbe);
   REQUIRE_FALSE(response.success);
-  leader.recordAppendEntriesResponse(2, response);
+  leader.recordAppendEntriesResponse(2, *firstProbe, response);
 
   std::size_t batches = 0;
   while (follower.lastLogIndex() < lastIndex) {
@@ -155,7 +217,7 @@ TEST_CASE("Raft splits AppendEntries into bounded batches",
     REQUIRE(request->entries.size() <= limit);
     response = follower.handleAppendEntries(*request);
     REQUIRE(response.success);
-    leader.recordAppendEntriesResponse(2, response);
+    leader.recordAppendEntriesResponse(2, *request, response);
     ++batches;
   }
   REQUIRE(batches == 2);
@@ -172,14 +234,17 @@ TEST_CASE("Raft AppendEntries batches respect the byte budget",
   REQUIRE(leader.append(command(large, 1)));
   REQUIRE(leader.append(command(large, 2)));
 
-  auto response = follower.handleAppendEntries(*leader.makeAppendEntries(2));
+  const auto firstProbe = leader.makeAppendEntries(2);
+  REQUIRE(firstProbe);
+  auto response = follower.handleAppendEntries(*firstProbe);
   REQUIRE_FALSE(response.success);
-  leader.recordAppendEntriesResponse(2, response);
+  leader.recordAppendEntriesResponse(2, *firstProbe, response);
 
   // The no-op fits, then the oversized entry would exceed the budget.
   auto request = leader.makeAppendEntries(2);
   REQUIRE(request->entries.size() == 1);
-  leader.recordAppendEntriesResponse(2, follower.handleAppendEntries(*request));
+  leader.recordAppendEntriesResponse(2, *request,
+                                     follower.handleAppendEntries(*request));
 
   // An entry larger than the whole budget is still sent on its own.
   request = leader.makeAppendEntries(2);

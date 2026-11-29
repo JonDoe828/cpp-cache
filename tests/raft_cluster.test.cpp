@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -178,8 +179,8 @@ bool submitUntilCommitted(ThreeNodeCluster &cluster, NodeId excluded,
   return false;
 }
 
-// Fails, blocks or acknowledges AppendEntries on demand, so a test can hold a
-// submitter inside an RPC while the log changes underneath it.
+// Fails, blocks or acknowledges AppendEntries while a test changes leadership
+// and reuses positions in the uncommitted log.
 class GateTransport final : public cppcache::raft::IRaftTransport {
 public:
   enum class Mode { Fail, Block, Ack };
@@ -230,6 +231,154 @@ private:
   std::mutex mutex_;
   std::condition_variable condition_;
   bool released_{false};
+};
+
+class BlockedFollowerTransport final : public cppcache::raft::IRaftTransport {
+public:
+  enum class BlockedRpc { AppendEntries, RequestVote };
+
+  BlockedFollowerTransport(RaftNode &slow, RaftNode &healthy, BlockedRpc rpc)
+      : slowPeerId_(slow.id()), blockedRpc_(rpc) {
+    transport_.registerNode(slowPeerId_, &slow);
+    transport_.registerNode(healthy.id(), &healthy);
+  }
+
+  std::atomic<bool> healthyPeerAvailable{true};
+  std::atomic<int> droppedHealthyPeerCalls{0};
+
+  bool slowPeerIsBlocked() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return blocked_;
+  }
+
+  void releaseSlowPeer() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      released_ = true;
+    }
+    condition_.notify_all();
+  }
+
+  std::optional<cppcache::raft::RequestVoteResponse>
+  requestVote(NodeId target,
+              const cppcache::raft::RequestVoteRequest &request) override {
+    if (blockedRpc_ == BlockedRpc::RequestVote) {
+      if (target == slowPeerId_) {
+        if (!waitForSlowPeer())
+          return std::nullopt;
+      } else {
+        std::unique_lock<std::mutex> lock(mutex_);
+        // The winning vote comes back only after the slow vote is in flight.
+        condition_.wait_for(lock, 5s,
+                            [&] { return blocked_ || released_ || expired_; });
+        if (!blocked_ || released_)
+          return std::nullopt;
+      }
+    }
+    return transport_.requestVote(target, request);
+  }
+
+  std::optional<cppcache::raft::AppendEntriesResponse>
+  appendEntries(NodeId target,
+                const cppcache::raft::AppendEntriesRequest &request) override {
+    if (target == slowPeerId_) {
+      if (blockedRpc_ != BlockedRpc::AppendEntries || !waitForSlowPeer())
+        return std::nullopt;
+    } else if (!healthyPeerAvailable.load()) {
+      ++droppedHealthyPeerCalls;
+      return std::nullopt;
+    }
+    return transport_.appendEntries(target, request);
+  }
+
+  std::optional<cppcache::raft::InstallSnapshotResponse> installSnapshot(
+      NodeId target,
+      const cppcache::raft::InstallSnapshotRequest &request) override {
+    return transport_.installSnapshot(target, request);
+  }
+
+private:
+  bool waitForSlowPeer() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (released_ || expired_ || blocked_)
+      return released_ && blockedRpc_ == BlockedRpc::AppendEntries;
+
+    blocked_ = true;
+    condition_.notify_all();
+    // Bound the wait even if a regression blocks the test's caller.
+    expired_ = !condition_.wait_for(lock, 5s, [&] { return released_; });
+    blocked_ = false;
+    condition_.notify_all();
+    return released_;
+  }
+
+  const NodeId slowPeerId_;
+  const BlockedRpc blockedRpc_;
+  InProcessTransport transport_;
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  bool blocked_{false};
+  bool released_{false};
+  bool expired_{false};
+};
+
+class CatchUpReadTransport final : public cppcache::raft::IRaftTransport {
+public:
+  CatchUpReadTransport(RaftNode &laggingPeer, RaftNode &upToDatePeer,
+                       LogIndex electionCommit)
+      : laggingPeerId_(laggingPeer.id()), electionCommit_(electionCommit) {
+    transport_.registerNode(laggingPeerId_, &laggingPeer);
+    transport_.registerNode(upToDatePeer.id(), &upToDatePeer);
+  }
+
+  std::atomic<int> startedBatches{0};
+  std::atomic<bool> readRoundSeen{false};
+
+  void allowBatches(int count) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      allowedBatches_ = count;
+    }
+    condition_.notify_all();
+  }
+
+  std::optional<cppcache::raft::RequestVoteResponse>
+  requestVote(NodeId target,
+              const cppcache::raft::RequestVoteRequest &request) override {
+    return transport_.requestVote(target, request);
+  }
+
+  std::optional<cppcache::raft::AppendEntriesResponse>
+  appendEntries(NodeId target,
+                const cppcache::raft::AppendEntriesRequest &request) override {
+    if (target == laggingPeerId_ && !request.entries.empty()) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      const auto batch = ++startedBatches;
+      if (!condition_.wait_for(lock, 5s,
+                               [&] { return allowedBatches_ >= batch; }))
+        return std::nullopt;
+    } else if (target != laggingPeerId_ &&
+               request.leaderCommit >= electionCommit_) {
+      // The up-to-date peer becomes unreachable after committing the no-op.
+      readRoundSeen.store(true);
+      return std::nullopt;
+    }
+    return transport_.appendEntries(target, request);
+  }
+
+  std::optional<cppcache::raft::InstallSnapshotResponse> installSnapshot(
+      NodeId target,
+      const cppcache::raft::InstallSnapshotRequest &request) override {
+    return transport_.installSnapshot(target, request);
+  }
+
+private:
+  const NodeId laggingPeerId_;
+  const LogIndex electionCommit_;
+  InProcessTransport transport_;
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  int allowedBatches_{0};
 };
 
 // Behaves like peer 3 with an initially empty log and never reaches peer 2. An
@@ -315,6 +464,147 @@ TEST_CASE("Raft elects a replacement leader after a partition",
     return cluster.nodes.at(oldLeader)->localRead("key") == "after-failover";
   }));
   REQUIRE(cluster.nodes.at(oldLeader)->role() == Role::Follower);
+}
+
+TEST_CASE("Raft elects a leader while one vote request is blocked",
+          "[raft][cluster][election][regression]") {
+  const RaftNodeOptions options{100ms, 10ms, 1ms, 0};
+  RaftNode slowPeer(
+      2, {1, 3}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  RaftNode healthyPeer(
+      3, {1, 2}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  auto transport = std::make_shared<BlockedFollowerTransport>(
+      slowPeer, healthyPeer, BlockedFollowerTransport::BlockedRpc::RequestVote);
+  RaftNode candidate(
+      1, {2, 3}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  candidate.setTransport(transport);
+  candidate.start();
+
+  REQUIRE(waitUntil([&] { return candidate.role() == Role::Leader; }));
+  REQUIRE(transport->slowPeerIsBlocked());
+  REQUIRE(candidate.submit(put("value", 1), 1s).status ==
+          ClientStatus::Committed);
+  REQUIRE(transport->slowPeerIsBlocked());
+
+  // The slow peer reports a newer term when the old vote finally reaches it.
+  const auto electedTerm = candidate.currentTerm();
+  REQUIRE(slowPeer.handleRequestVote({electedTerm + 1, 3, 0, 0}).voteGranted);
+  transport->releaseSlowPeer();
+  REQUIRE(waitUntil([&] {
+    return candidate.currentTerm() > electedTerm &&
+           candidate.role() != Role::Leader;
+  }));
+}
+
+TEST_CASE("Raft commits and confirms fresh reads with one follower blocked",
+          "[raft][cluster][replication][regression]") {
+  // Recovery in this test must come from the read's own retries.
+  const RaftNodeOptions options{20ms, 10s, 1ms, 0};
+  RaftNode slowPeer(
+      2, {1, 3}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  RaftNode healthyPeer(
+      3, {1, 2}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  auto transport = std::make_shared<BlockedFollowerTransport>(
+      slowPeer, healthyPeer,
+      BlockedFollowerTransport::BlockedRpc::AppendEntries);
+  RaftNode leader(
+      1, {2, 3}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(waitUntil([&] { return transport->slowPeerIsBlocked(); }));
+
+  REQUIRE(leader.submit(put("value", 1), 1s).status == ClientStatus::Committed);
+  REQUIRE(transport->slowPeerIsBlocked());
+
+  // The successful write's earlier acknowledgement cannot authorize a read.
+  transport->healthyPeerAvailable.store(false);
+  CHECK(leader.read("key", 100ms).status == ClientStatus::Timeout);
+
+  const auto dropsBeforeRead = transport->droppedHealthyPeerCalls.load();
+  auto pendingRead =
+      std::async(std::launch::async, [&] { return leader.read("key", 2s); });
+  const bool retried = waitUntil(
+      [&] {
+        // Allow for both an in-flight and a queued request from the prior read.
+        return transport->droppedHealthyPeerCalls.load() >= dropsBeforeRead + 4;
+      },
+      1s);
+  const bool waitingForPeer =
+      pendingRead.wait_for(0ms) == std::future_status::timeout;
+  transport->healthyPeerAvailable.store(true);
+  const auto read = pendingRead.get();
+  REQUIRE(retried);
+  REQUIRE(waitingForPeer);
+  REQUIRE(read.status == ClientStatus::Committed);
+  REQUIRE(read.value == "value");
+  REQUIRE(transport->slowPeerIsBlocked());
+  REQUIRE_FALSE(slowPeer.localRead("key"));
+
+  transport->releaseSlowPeer();
+  REQUIRE(waitUntil([&] { return slowPeer.localRead("key") == "value"; }));
+}
+
+TEST_CASE("Raft confirms a read while a lagging follower is catching up",
+          "[raft][cluster][replication][regression]") {
+  // The lagging peer needs a third batch even after acknowledging the read.
+  const auto prefixSize = 2 * RaftCore::kMaxAppendEntriesPerRequest + 1;
+  cppcache::raft::PersistedRaftState state;
+  state.currentTerm = 1;
+  state.commitIndex = prefixSize;
+  state.log.assign(prefixSize, {1, {KvOperation::NoOp, "", "", "", 0}});
+  state.log.front().command = put("value", 1);
+  auto leaderStorage = std::make_shared<MemoryRaftStorage>();
+  auto upToDateStorage = std::make_shared<MemoryRaftStorage>();
+  leaderStorage->save(state);
+  upToDateStorage->save(state);
+
+  const LogIndex electionCommit = state.commitIndex + 1;
+  const RaftNodeOptions options{20ms, 10s, 1ms, 0};
+  RaftNode laggingPeer(
+      2, {1, 3}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  RaftNode upToDatePeer(
+      3, {1, 2}, upToDateStorage,
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  auto transport = std::make_shared<CatchUpReadTransport>(
+      laggingPeer, upToDatePeer, electionCommit);
+  RaftNode leader(
+      1, {2, 3}, leaderStorage,
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(waitUntil([&] {
+    return leader.commitIndex() == electionCommit &&
+           transport->startedBatches.load() == 1;
+  }));
+
+  REQUIRE_FALSE(transport->readRoundSeen.load());
+  auto pendingRead =
+      std::async(std::launch::async, [&] { return leader.read("key", 2s); });
+  REQUIRE(waitUntil([&] { return transport->readRoundSeen.load(); }));
+
+  transport->allowBatches(1);
+  REQUIRE(waitUntil([&] { return transport->startedBatches.load() == 2; }));
+  // The first batch was sent before the read started.
+  CHECK(pendingRead.wait_for(30ms) == std::future_status::timeout);
+
+  transport->allowBatches(2);
+  REQUIRE(waitUntil([&] { return transport->startedBatches.load() == 3; }));
+  const auto read = pendingRead.get();
+  transport->allowBatches(3);
+  REQUIRE(read.status == ClientStatus::Committed);
+  REQUIRE(read.value == "value");
 }
 
 TEST_CASE("Raft reads require acknowledgements from distinct peers",

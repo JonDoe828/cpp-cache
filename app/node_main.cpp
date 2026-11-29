@@ -137,8 +137,14 @@ int main(int argc, char **argv) {
     auto activePolicy = cacheStatus->activePolicy();
     std::signal(SIGINT, requestStop);
     std::signal(SIGTERM, requestStop);
-    transport->start();
-    node.start();
+    try {
+      transport->start();
+      node.start();
+    } catch (...) {
+      // TCP handlers hold a raw pointer to this node.
+      transport->stop();
+      throw;
+    }
     std::cout << "node " << configuration.id << " listening on "
               << configuration.listen.host << ':' << configuration.listen.port
               << '\n'

@@ -7,7 +7,8 @@
 namespace cppcache::raft {
 
 // Outbound Raft RPC channel to a peer. Each call returns std::nullopt when
-// the peer could not be reached or did not answer.
+// the peer could not be reached or did not answer. Implementations must
+// support calls from multiple worker threads.
 class IRaftTransport {
 public:
   virtual ~IRaftTransport() = default;

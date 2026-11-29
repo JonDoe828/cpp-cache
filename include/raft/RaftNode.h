@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -41,9 +42,8 @@ struct ReadResult {
   std::optional<std::string> value;
 };
 
-// Drives a RaftCore with one worker thread for elections and heartbeats, sends
-// RPCs through IRaftTransport and applies committed entries to the
-// KvStateMachine. submit() and read() run on the caller's thread.
+// Schedules elections and heartbeats on one worker. Each peer has independent
+// vote and replication workers. submit() and read() run on the caller's thread.
 class RaftNode {
 public:
   RaftNode(NodeId id, std::vector<NodeId> peers,
@@ -78,13 +78,25 @@ public:
   std::optional<std::string> localRead(const std::string &key);
 
 private:
+  struct PeerWorker {
+    NodeId id;
+    std::thread replication;
+    std::thread voting;
+    Term confirmedTerm{0};
+    std::uint64_t confirmedGeneration{0};
+  };
+
   void run();
   void runElection();
-  std::size_t replicateAll();
-  bool replicatePeer(NodeId peer);
+  void runVoting(NodeId peer);
+  void runReplication(PeerWorker &peer);
+  std::uint64_t requestReplication();
+  void replicatePeer(PeerWorker &peer);
   void applyCommitted();
   void resetElectionDeadline();
   void recordWorkerFailure(std::string message);
+  void signalStop();
+  void joinWorkers();
   std::shared_ptr<IRaftTransport> transport() const;
 
   NodeId id_;
@@ -102,8 +114,15 @@ private:
   std::atomic<std::int64_t> electionDeadlineMillis_{0};
   std::chrono::steady_clock::time_point lastHeartbeat_{};
 
+  // Guards vote scheduling, replication scheduling, and read confirmations.
   std::mutex replicationMutex_;
+  std::condition_variable electionChanged_;
+  std::condition_variable replicationChanged_;
+  std::optional<RequestVoteRequest> pendingElection_;
+  std::vector<PeerWorker> peerWorkers_;
+  std::uint64_t replicationGeneration_{0};
   std::mutex applyMutex_;
+  std::condition_variable appliedChanged_;
   using SubmissionKey = std::pair<LogIndex, Term>;
   // Registered under applyMutex_ before the entry can be applied. An empty
   // result means the caller is still waiting for this (index, term).

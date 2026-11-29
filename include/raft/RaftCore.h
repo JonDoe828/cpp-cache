@@ -29,20 +29,23 @@ public:
 
   RequestVoteRequest startElection();
   RequestVoteResponse handleRequestVote(const RequestVoteRequest &request);
-  bool recordVote(NodeId peer, const RequestVoteResponse &response);
+  bool recordVote(NodeId peer, const RequestVoteResponse &response,
+                  std::optional<Term> requestTerm = std::nullopt);
 
   std::optional<AppendEntriesRequest> makeAppendEntries(NodeId peer) const;
   AppendEntriesResponse
   handleAppendEntries(const AppendEntriesRequest &request);
-  void recordAppendEntriesResponse(NodeId peer,
+  // Returns true if this reply advanced the commit index.
+  bool recordAppendEntriesResponse(NodeId peer,
+                                   const AppendEntriesRequest &request,
                                    const AppendEntriesResponse &response);
 
   std::optional<InstallSnapshotRequest> makeInstallSnapshot(NodeId peer) const;
   InstallSnapshotResponse
   handleInstallSnapshot(const InstallSnapshotRequest &request);
   void recordInstallSnapshotResponse(NodeId peer,
-                                     const InstallSnapshotResponse &response,
-                                     LogIndex installedIndex);
+                                     const InstallSnapshotRequest &request,
+                                     const InstallSnapshotResponse &response);
 
   std::optional<LogPosition> append(const storage::KvCommand &command);
   std::vector<CommittedEntry> takeCommitted();
@@ -50,7 +53,8 @@ public:
 
   // Fail-stop: every later call throws until the node is restarted.
   void halt();
-  bool hasCommittedCurrentTermEntry() const;
+  bool hasCommittedCurrentTermEntry(
+      std::optional<Term> expectedTerm = std::nullopt) const;
 
   void becomeFollower(Term term, std::optional<NodeId> leader = std::nullopt);
   Role role() const;

@@ -1,0 +1,199 @@
+// Generates the architecture diagrams in docs/ from one description, so the
+// Chinese and English versions always show the same content.
+//
+// Usage, from the repository root:
+//   node docs/gen-architecture.js docs/architecture.drawio                    # Chinese, plain style
+//   node docs/gen-architecture.js docs/architecture-sketch-en.drawio sketch en  # English, hand-drawn style
+// Export each page to PNG with the draw.io desktop CLI (-e embeds the diagram,
+// -p selects the page, 1 = overview, 2 = layers):
+//   drawio -x -f png -e -b 20 -p 1 -o docs/architecture-1-overview.drawio.png docs/architecture.drawio
+//
+// The layout follows ByteDance's open-source diagrams.
+// Page 1 copies KubeBrain docs/images/project_overview.png (client -> cluster of
+// leader/followers -> storage) plus the numbered request/response arrow pairs of
+// godel-scheduler docs/images/godel-arch.png.
+// Page 2 copies KubeBrain docs/images/project_architecture.png (stacked layers with
+// module boxes), the side columns of CloudWeGo Hertz/Kitex/Volo (Tool / Common),
+// CloudWeGo's "name + one-line description" boxes, and Godel's draw.io palette.
+const fs = require("fs");
+
+const esc = (s) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const BLUE = "fillColor=#dae8fc;strokeColor=#6c8ebf;";
+const PURPLE = "fillColor=#e1d5e7;strokeColor=#9673a6;";
+const S = {
+  layer: `rounded=1;arcSize=6;absoluteArcSize=0;whiteSpace=wrap;html=1;${BLUE}verticalAlign=top;align=center;spacingTop=6;fontSize=14;fontStyle=1;connectable=0;`,
+  layerLeft: `rounded=1;arcSize=4;whiteSpace=wrap;html=1;${BLUE}verticalAlign=top;align=left;spacingTop=8;spacingLeft=14;fontSize=14;connectable=0;`,
+  frame: "rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#333333;verticalAlign=top;align=left;spacingTop=8;spacingLeft=14;fontSize=14;connectable=0;",
+  module: `rounded=1;arcSize=12;whiteSpace=wrap;html=1;${PURPLE}fontSize=13;spacing=4;`,
+  file: `shape=cylinder3;size=10;boundedLbl=1;whiteSpace=wrap;html=1;${PURPLE}fontSize=13;`,
+  client: `rounded=1;arcSize=12;whiteSpace=wrap;html=1;${BLUE}fontSize=13;`,
+  text: "text;html=1;whiteSpace=wrap;align=left;verticalAlign=top;fontSize=12;",
+  edge: "endArrow=classic;endFill=1;html=1;strokeWidth=1.5;strokeColor=#000000;fontSize=12;edgeStyle=orthogonalEdgeStyle;rounded=0;labelBackgroundColor=none;",
+};
+
+// Sketch preview: draw.io's own "Sketch" toggle (Format.js sets sketch=1, curveFitting and
+// jiggle from Editor.sketchDefault*; font from Editor.sketchFontFamily), coloured like
+// CloudWeGo Hertz / Volo: black strokes, white boxes, blue titles, blue hachure backdrop.
+const EN = process.argv.includes("en");
+const L = (zh, en) => (EN ? en : zh);
+
+if (process.argv.includes("sketch")) {
+  const SK = "sketch=1;curveFitting=1;jiggle=2;fontFamily=Architects Daughter;fontSource=https%3A%2F%2Ffonts.googleapis.com%2Fcss%3Ffamily%3DArchitects%2BDaughter;";
+  const WHITE = "fillColor=#FFFFFF;strokeColor=#000000;";
+  const HATCH = "fillColor=#dae8fc;fillStyle=hachure;hachureGap=6;strokeColor=#3C64C8;";
+  const TITLE = "fontColor=#2B50A8;";
+  S.layer = SK + S.layer.replace(BLUE, WHITE) + TITLE;
+  S.layerLeft = SK + S.layerLeft.replace(BLUE, HATCH) + TITLE;
+  S.frame = SK + S.frame.replace("fillColor=#FFFFFF;strokeColor=#333333;", HATCH) + TITLE;
+  S.module = SK + S.module.replace(PURPLE, WHITE);
+  S.file = SK + S.file.replace(PURPLE, WHITE);
+  S.client = SK + S.client.replace(BLUE, WHITE);
+  S.text = SK + S.text;
+  S.edge = SK + S.edge;
+}
+
+const box = (name, desc) =>
+  `<b>${name}</b>` + (desc ? `<br><font style="font-size:11px" color="#333333">${desc}</font>` : "");
+
+class Page {
+  constructor(id, name) {
+    this.id = id;
+    this.name = name;
+    this.cells = [];
+    this.geo = {};
+    this.n = 0;
+  }
+  v(id, value, style, x, y, w, h) {
+    this.geo[id] = { x, y, w, h };
+    this.cells.push(
+      `<mxCell id="${id}" value="${esc(value)}" style="${style}" vertex="1" parent="1">` +
+        `<mxGeometry x="${x}" y="${y}" width="${w}" height="${h}" as="geometry"/></mxCell>`
+    );
+    return id;
+  }
+  // Edge leaving `src` and entering `dst` at absolute x (vertical) or y (horizontal).
+  e(src, dst, label, o = {}) {
+    let style = S.edge;
+    const g1 = this.geo[src], g2 = this.geo[dst];
+    if (o.atX !== undefined) {
+      const down = g1.y < g2.y;
+      style += `exitX=${(o.atX - g1.x) / g1.w};exitY=${down ? 1 : 0};exitDx=0;exitDy=0;`;
+      style += `entryX=${(o.atX - g2.x) / g2.w};entryY=${down ? 0 : 1};entryDx=0;entryDy=0;`;
+    }
+    if (o.atY !== undefined) {
+      const right = g1.x < g2.x;
+      style += `exitX=${right ? 1 : 0};exitY=${(o.atY - g1.y) / g1.h};exitDx=0;exitDy=0;`;
+      style += `entryX=${right ? 0 : 1};entryY=${(o.atY - g2.y) / g2.h};entryDx=0;entryDy=0;`;
+    }
+    if (o.align) style += `align=${o.align};`;
+    if (o.bg) style = style.replace("labelBackgroundColor=none;", "labelBackgroundColor=#FFFFFF;");
+    const pos = o.pos !== undefined ? ` x="${o.pos}"` : "";
+    const off = o.off ? `<mxPoint x="${o.off[0]}" y="${o.off[1]}" as="offset"/>` : "";
+    this.cells.push(
+      `<mxCell id="${this.id}-e${++this.n}" value="${esc(label)}" style="${style}" edge="1" parent="1" source="${src}" target="${dst}">` +
+        `<mxGeometry${pos} relative="1" as="geometry">${off}</mxGeometry></mxCell>`
+    );
+  }
+  xml() {
+    return (
+      `<diagram id="${this.id}" name="${esc(this.name)}"><mxGraphModel adaptiveColors="auto" grid="1" gridSize="10" page="0"><root>` +
+      `<mxCell id="0"/><mxCell id="1" parent="0"/>${this.cells.join("")}</root></mxGraphModel></diagram>`
+    );
+  }
+}
+
+// ---------------- Page 1: cluster overview ----------------
+const p1 = new Page("overview", L("1 集群总览", "1 Cluster overview"));
+p1.v("p1-title", L(`<font style="font-size:20px"><b>cpp-cache 集群总览</b></font><br>一次写请求：① → ② → ③ → ④`,
+  `<font style="font-size:20px"><b>cpp-cache cluster overview</b></font><br>A write request: 1 → 2 → 3 → 4`), S.text, 40, 0, 900, 56);
+p1.v("p1-client", L(box("客户端", "cpp_cache_cli → TcpKvClient：先试上次的 Leader，选举期间每 50 ms 重试"),
+  box("Client", "cpp_cache_cli → TcpKvClient: tries the last known leader first, retries every 50 ms during an election")), S.client, 330, 70, 640, 80);
+p1.v("p1-cluster", L(
+  "<b>cpp-cache 集群</b>（Raft，3 个节点，成员固定）<br>跨节点并行发送 RequestVote 和 AppendEntries",
+  "<b>cpp-cache cluster</b> (Raft, 3 nodes, static membership)<br>Parallel RequestVote and AppendEntries across peers"), S.layerLeft, 40, 240, 1220, 250);
+p1.v("p1-n2", L(box("节点 2 · Follower", "127.0.0.1:7002<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 2 · Follower", "127.0.0.1:7002<br>Raft + KV state machine + local cache (auto policy)")), S.module, 80, 310, 260, 140);
+p1.v("p1-n1", L(box("节点 1 · Leader", "127.0.0.1:7001<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 1 · Leader", "127.0.0.1:7001<br>Raft + KV state machine + local cache (auto policy)")), S.module, 520, 310, 260, 140);
+p1.v("p1-n3", L(box("节点 3 · Follower", "127.0.0.1:7003<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 3 · Follower", "127.0.0.1:7003<br>Raft + KV state machine + local cache (auto policy)")), S.module, 960, 310, 260, 140);
+p1.v("p1-disk", L("<b>本地磁盘</b>（每个节点一个 Raft 状态文件：任期、投票、提交位置、快照、日志）",
+  "<b>Local disk</b> (one Raft state file per node: term, vote, commit index, snapshot, log)"), S.layerLeft, 40, 560, 1220, 180);
+p1.v("p1-f2", box("data/node2.raft"), S.file, 110, 615, 200, 100);
+p1.v("p1-f1", box("data/node1.raft"), S.file, 550, 615, 200, 100);
+p1.v("p1-f3", box("data/node3.raft"), S.file, 990, 615, 200, 100);
+p1.e("p1-client", "p1-n1", L("① 写请求<br>put / append / erase", "1. Write request<br>put / append / erase"), { atX: 620, pos: -0.3, off: [-80, 0], align: "right" });
+p1.e("p1-n1", "p1-client", L("④ 提交并 apply 后回复", "4. Reply after commit and apply"), { atX: 680, pos: 0.3, off: [75, 0], align: "left" });
+p1.e("p1-n1", "p1-n2", L("② AppendEntries<br>复制日志、心跳", "2. AppendEntries<br>replicate log, heartbeat"), { atY: 355, off: [0, -22] });
+p1.e("p1-n2", "p1-n1", L("③ 写盘后确认", "3. Ack after persisting"), { atY: 410, off: [0, 14] });
+p1.e("p1-n1", "p1-n3", L("② AppendEntries<br>复制日志、心跳", "2. AppendEntries<br>replicate log, heartbeat"), { atY: 355, off: [0, -22] });
+p1.e("p1-n3", "p1-n1", L("③ 写盘后确认", "3. Ack after persisting"), { atY: 410, off: [0, 14] });
+for (const k of ["2", "1", "3"]) p1.e(`p1-n${k}`, `p1-f${k}`, "fsync + rename", { bg: true });
+p1.v("p1-note", L(
+  "• Leader 拿到多数派（含自己）的确认就能提交本任期的日志。应用日志后回复客户端。<br>" +
+  "• 每次读需要本任期多数派的新确认，还要等本任期已有日志提交。Leader 先应用日志，再读本地状态机。<br>" +
+  "• 任何节点都可能当选 Leader；落后太多的节点由 Leader 用 InstallSnapshot 补发快照。<br>" +
+  "• 每个节点按自己收到的访问各自选缓存策略，三个节点可以不一样；缓存内容不进快照和 Raft 日志。",
+  "• A majority, including the leader, can commit a current-term entry. The leader applies it before replying.<br>" +
+  "• Each read needs fresh acknowledgements from a majority and a committed entry in the current term. The leader applies the log before reading.<br>" +
+  "• Any node can become leader; a follower that falls too far behind receives a snapshot through InstallSnapshot.<br>" +
+  "• Each node picks its cache policy from its own traffic, so nodes may differ; cache contents never enter snapshots or the Raft log."),
+  S.text, 40, 760, 1220, 90);
+
+// ---------------- Page 2: module layers inside one node ----------------
+const p2 = new Page("layers", L("2 模块分层", "2 Module layers"));
+p2.v("p2-frame", L("<b>cpp_cache_node 模块分层</b>（单个节点进程，上层调用下层）",
+  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 820);
+p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 740);
+p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 740);
+const sideY = [130, 300, 470, 640];
+[["cpp_cache_cli", L("命令行客户端", "Command-line client")],
+ ["TcpKvClient", L("找 Leader、重试，重试带同一 requestId", "Finds the leader; retries reuse the same requestId")],
+ ["raft_benchmark", L("三节点写吞吐与故障切换耗时", "3-node write throughput and failover time")],
+ ["cache_policy_benchmark", L("各缓存策略命中率对比", "Hit rates of each cache policy")]]
+  .forEach(([n, d], i) => p2.v(`p2-tool${i}`, box(n, d), S.module, 60, sideY[i], 180, 120));
+[[L("Catch2 测试", "Catch2 tests"), L("单元、进程内集群、TCP 集群", "Unit, in-process cluster, TCP cluster")],
+ ["ThreadSanitizer", L("查数据竞争", "Data races")],
+ ["ASan + UBSan", L("查内存错误和未定义行为", "Memory errors and undefined behavior")],
+ ["GitHub Actions CI", L("Release / TSan / ASan 三套构建", "Release, TSan and ASan builds")]]
+  .forEach(([n, d], i) => p2.v(`p2-qa${i}`, box(n, d), S.module, 1300, sideY[i], 180, 120));
+
+const row = (id, title, x, y, w, items, boxW) => {
+  p2.v(id, title, S.layer, x, y, w, 130);
+  const gap = items.length > 1 ? (w - 40 - items.length * boxW) / (items.length - 1) : 0;
+  items.forEach(([n, d], i) => p2.v(`${id}-${i}`, box(n, d), S.module, x + 20 + i * (boxW + gap), y + 44, boxW, 70));
+};
+row("p2-net", L("网络层 · raft_lib", "Network · raft_lib"), 280, 80, 980, [
+  ["TcpTransport", L("收发 Raft RPC 与客户端请求，有界队列", "Raft RPCs and client requests, bounded queues")],
+  ["TcpProtocol", L("长度前缀帧编解码", "Length-prefixed frame codec")],
+  ["TcpSocket", L("POSIX socket，带超时", "POSIX sockets with deadlines")],
+  ["InProcessTransport", L("同进程直连，测试时注入断网", "In-process calls, injectable partitions for tests")]], 220);
+row("p2-raft", L("共识层 · raft_lib", "Consensus · raft_lib"), 280, 230, 980, [
+  ["RaftNode", L("选举与心跳定时<br>每个对端各有投票线程和复制线程<br>提交后按序应用，读请求需多数派确认",
+    "Election and heartbeat timers<br>Separate vote and replication workers per peer<br>Ordered apply and quorum-confirmed reads")],
+  ["RaftCore", L("纯协议状态机：选举、日志一致性、多数派提交、快照",
+    "Protocol state machine: election, log consistency, majority commit, snapshots")]], 460);
+row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 280, 380, 480, [
+  ["KvStateMachine", L("确定性 apply，按 clientId 去重", "Deterministic apply, dedup by clientId")],
+  ["KvCodec", L("命令与快照编码", "Command and snapshot encoding")]], 210);
+row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 380, 480, [
+  ["FileRaftStorage", L("临时文件 + fsync + rename", "Temp file + fsync + rename")],
+  ["MemoryRaftStorage", L("只放内存，测试与基准用", "In memory, for tests and benchmarks")]], 210);
+row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_lib · IKvStore"), 280, 530, 980, [
+  ["CachedKvStore", L("IKvStore 装饰器：读先查缓存，未命中回源；写、删、恢复前先失效",
+    "IKvStore decorator: cache first, read-through on miss; invalidates before write, erase, restore")],
+  [L("Auto 选策略", "Auto policy"), L("默认从 LRU-K 起步<br>每 4,096 条样本回放六种策略<br>读命中数更高才切换",
+    "Starts with LRU-K<br>Replays 6 policies per 4,096 sampled operations<br>Switches only for more read hits")],
+  ["InMemoryKvStore", L("哈希表 + 读写锁，权威数据", "Hash map + reader-writer lock, authoritative data")]], 300);
+row("p2-cache", L("缓存层 · cache_lib（header-only）· ICachePolicy", "Cache · cache_lib (header-only) · ICachePolicy"), 280, 680, 980, [
+  ["LruCache", L("哈希表 + 双向链表", "Hash map + doubly linked list")],
+  ["LfuCache", L("频次桶，带老化", "Frequency buckets with aging")],
+  ["ArcCache", L("自适应，带幽灵表", "Adaptive, with ghost lists")],
+  ["KAdmissionCache", L("K 次访问后进入主缓存<br>LRU-K / LFU-K / ARC-K",
+    "Enters the main cache after K accesses<br>LRU-K / LFU-K / ARC-K")],
+  ["Sharded*Cache", L("按 key 分片，降锁竞争", "Sharded by key, less lock contention")]], 176);
+
+fs.writeFileSync(process.argv[2], `<mxfile host="drawio">${p1.xml()}${p2.xml()}</mxfile>`);
+console.log("wrote", process.argv[2]);
