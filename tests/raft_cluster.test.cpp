@@ -112,6 +112,130 @@ public:
   }
 };
 
+class PausedStorage final : public cppcache::raft::IRaftStorage {
+public:
+  enum class Stage { Append, Commit };
+
+  cppcache::raft::PersistedRaftState load() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_;
+  }
+
+  void save(const cppcache::raft::PersistedRaftState &state) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto stage = state.commitIndex == 1 ? Stage::Append : Stage::Commit;
+    if (state.log.size() == 2 && stage_ == stage) {
+      paused_ = true;
+      changed_.notify_all();
+      if (!changed_.wait_for(lock, 5s, [&] { return !stage_; }))
+        throw std::runtime_error("timed out waiting to release Raft storage");
+      if (failOnRelease_)
+        throw std::runtime_error("injected commit save failure");
+    }
+    state_ = state;
+  }
+
+  void pauseAt(Stage stage) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stage_ = stage;
+  }
+
+  bool waitForPause(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_for(lock, timeout, [&] { return paused_; });
+  }
+
+  void release(bool fail = false) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stage_.reset();
+      failOnRelease_ = fail;
+    }
+    changed_.notify_all();
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::condition_variable changed_;
+  cppcache::raft::PersistedRaftState state_;
+  std::optional<Stage> stage_;
+  bool paused_{false};
+  bool failOnRelease_{false};
+};
+
+class ObservedFollowerTransport final : public cppcache::raft::IRaftTransport {
+public:
+  explicit ObservedFollowerTransport(bool delayVoteReply)
+      : delayVoteReply_(delayVoteReply) {}
+
+  std::atomic<int> heartbeats{0};
+
+  std::optional<cppcache::raft::RequestVoteResponse>
+  requestVote(NodeId target,
+              const cppcache::raft::RequestVoteRequest &request) override {
+    if (delayVoteReply_) {
+      std::unique_lock<std::mutex> lock(voteMutex_);
+      if (target == 3) {
+        pendingVoteTerm_ = request.term;
+        voteChanged_.notify_all();
+        if (!voteChanged_.wait_for(lock, 5s, [&] { return releaseVote_; }))
+          return std::nullopt;
+        returningReply_ = true;
+        voteChanged_.notify_all();
+        return cppcache::raft::RequestVoteResponse{request.term, true};
+      }
+      // Peer 2 supplies the winning vote only after peer 3 has a vote pending.
+      if (!voteChanged_.wait_for(lock, 5s, [&] {
+            return pendingVoteTerm_ == request.term || releaseVote_;
+          }) ||
+          pendingVoteTerm_ != request.term)
+        return std::nullopt;
+    }
+    return follower_.handleRequestVote(request);
+  }
+
+  std::optional<cppcache::raft::AppendEntriesResponse>
+  appendEntries(NodeId target,
+                const cppcache::raft::AppendEntriesRequest &request) override {
+    if (target != 2)
+      return std::nullopt;
+    const auto reply = follower_.handleAppendEntries(request);
+    if (reply.success && request.entries.empty())
+      ++heartbeats;
+    return reply;
+  }
+
+  std::optional<cppcache::raft::InstallSnapshotResponse> installSnapshot(
+      NodeId, const cppcache::raft::InstallSnapshotRequest &request) override {
+    return follower_.handleInstallSnapshot(request);
+  }
+
+  LogIndex commitIndex() const { return follower_.commitIndex(); }
+
+  void releaseDelayedVote() {
+    {
+      std::lock_guard<std::mutex> lock(voteMutex_);
+      releaseVote_ = true;
+    }
+    voteChanged_.notify_all();
+  }
+
+  bool waitForDelayedVoteReply(cppcache::raft::Term term) {
+    std::unique_lock<std::mutex> lock(voteMutex_);
+    return voteChanged_.wait_for(lock, 1s, [&] { return returningReply_; }) &&
+           pendingVoteTerm_ == term;
+  }
+
+private:
+  RaftCore follower_{2, {1}, std::make_shared<MemoryRaftStorage>()};
+  const bool delayVoteReply_;
+  std::mutex voteMutex_;
+  std::condition_variable voteChanged_;
+  std::optional<cppcache::raft::Term> pendingVoteTerm_;
+  bool releaseVote_{false};
+  bool returningReply_{false};
+};
+
 KvCommand put(std::string value, std::uint64_t requestId) {
   return {KvOperation::Put, "key", std::move(value), "client", requestId};
 }
@@ -792,6 +916,113 @@ TEST_CASE("Raft worker reports failures and can be restarted safely",
   std::thread secondStop([&] { node->stop(); });
   firstStop.join();
   secondStop.join();
+}
+
+TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
+          "[raft][cluster][persistence][regression]") {
+  auto stage = PausedStorage::Stage::Append;
+  bool failCommit = false;
+  bool delayVoteReply = false;
+  SECTION("the new entry is being saved") {}
+  SECTION("the updated commit index is being saved") {
+    stage = PausedStorage::Stage::Commit;
+  }
+  SECTION("persisting the updated commit index fails") {
+    stage = PausedStorage::Stage::Commit;
+    failCommit = true;
+  }
+  SECTION("a delayed vote reply arrives while the entry is being saved") {
+    delayVoteReply = true;
+  }
+
+  const auto storage = std::make_shared<PausedStorage>();
+  const auto transport =
+      std::make_shared<ObservedFollowerTransport>(delayVoteReply);
+  RaftNodeOptions options;
+  options.electionTimeout = 100ms;
+  options.heartbeatInterval = 20ms;
+  options.tickInterval = 5ms;
+  options.snapshotThreshold = 0;
+  const auto peers = delayVoteReply ? std::vector<NodeId>{2, 3}
+                                    : std::vector<NodeId>{2};
+  RaftNode leader(1, peers, storage,
+                  std::make_unique<KvStateMachine>(
+                      std::make_unique<InMemoryKvStore>()),
+                  options);
+  std::future<cppcache::raft::SubmitResult> submission;
+  struct ReleaseGates {
+    PausedStorage &storage;
+    ObservedFollowerTransport &transport;
+    ~ReleaseGates() {
+      storage.release();
+      transport.releaseDelayedVote();
+    }
+  } release{*storage, *transport};
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(waitUntil([&] {
+    return storage->load().commitIndex == 1 && transport->heartbeats > 0;
+  }));
+
+  storage->pauseAt(stage);
+  submission = std::async(std::launch::async,
+                          [&] { return leader.submit(put("value", 1), 3s); });
+
+  REQUIRE(storage->waitForPause(1s));
+  if (delayVoteReply) {
+    transport->releaseDelayedVote();
+    REQUIRE(transport->waitForDelayedVoteReply(storage->load().currentTerm));
+  }
+  const int initialHeartbeats = transport->heartbeats;
+  const int requiredHeartbeats = delayVoteReply ? 5 : 2;
+  CHECK(waitUntil(
+      [&] { return transport->heartbeats >= initialHeartbeats + requiredHeartbeats; },
+      1s));
+  CHECK(storage->load().commitIndex == 1);
+  CHECK(transport->commitIndex() == 1);
+  CHECK(submission.wait_for(0ms) == std::future_status::timeout);
+
+  storage->release(failCommit);
+  REQUIRE(submission.wait_for(2s) == std::future_status::ready);
+  if (failCommit) {
+    CHECK(submission.get().status != ClientStatus::Committed);
+    REQUIRE(waitUntil([&] { return leader.workerFailure().has_value(); }));
+    CHECK(*leader.workerFailure() == "injected commit save failure");
+    CHECK(storage->load().commitIndex == 1);
+    CHECK_FALSE(leader.localRead("key"));
+    return;
+  }
+  CHECK(submission.get().status == ClientStatus::Committed);
+  CHECK(storage->load().commitIndex == 2);
+  CHECK(leader.localRead("key") == "value");
+}
+
+TEST_CASE("Raft rechecks the election deadline at storage admission",
+          "[raft][election][persistence][regression]") {
+  const auto storage = std::make_shared<PausedStorage>();
+  cppcache::raft::RaftCore follower(2, {1}, storage);
+  REQUIRE(follower.handleAppendEntries({1, 1, 0, 0, {{1, put("before", 1)}}, 1})
+              .success);
+  storage->pauseAt(PausedStorage::Stage::Append);
+  auto append = std::async(std::launch::async, [&] {
+    return follower.handleAppendEntries({1, 1, 1, 1, {{1, put("after", 2)}}, 1});
+  });
+  std::future<std::optional<cppcache::raft::RequestVoteRequest>> election;
+  struct ReleaseStorage {
+    PausedStorage &storage;
+    ~ReleaseStorage() { storage.release(); }
+  } release{*storage};
+
+  REQUIRE(storage->waitForPause(1s));
+  election = std::async(std::launch::async, [&] {
+    return follower.tryStartElection([] { return true; });
+  });
+  REQUIRE(election.wait_for(500ms) == std::future_status::ready);
+  CHECK_FALSE(election.get());
+  storage->release();
+  REQUIRE(append.get().success);
+  CHECK_FALSE(follower.tryStartElection([] { return false; }));
+  CHECK(follower.currentTerm() == 1);
 }
 
 TEST_CASE("Raft validates snapshots before changing durable progress",

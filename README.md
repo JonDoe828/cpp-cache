@@ -134,6 +134,12 @@ costs and what a production-grade alternative would look like.
 retained log entry) to a temporary file, fsyncs it, and atomically renames it
 on every change.
 
+File-backed nodes use one ordered persistence worker per node. The Raft core
+releases its state lock while the worker writes the file, so an established
+leader can continue to send heartbeats from the durable prefix. The node
+applies commits and sends successful replies after the required state is durable.
+`MemoryRaftStorage` keeps inline saves for in-process tests and benchmarks.
+
 - **Current approach:** recovery is trivial because the file is always a
   complete, consistent image, and there is no torn-write handling to get wrong.
   The cost of each append grows with log length plus snapshot size, so

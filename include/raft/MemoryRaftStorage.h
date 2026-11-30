@@ -10,6 +10,7 @@ namespace cppcache::raft {
 // survives a restart.
 class MemoryRaftStorage final : public IRaftStorage {
 public:
+  bool requiresBackgroundWriter() const noexcept override { return false; }
   PersistedRaftState load() const override;
   void save(const PersistedRaftState &state) override;
 

@@ -43,7 +43,7 @@ struct ReadResult {
 };
 
 // Schedules elections and heartbeats on one worker. Each peer has independent
-// vote and replication workers. submit() and read() run on the caller's thread.
+// vote and replication workers. Another worker applies durably committed logs.
 class RaftNode {
 public:
   RaftNode(NodeId id, std::vector<NodeId> peers,
@@ -87,6 +87,7 @@ private:
   };
 
   void run();
+  void runApply();
   void runElection();
   void runVoting(NodeId peer);
   void runReplication(PeerWorker &peer);
@@ -109,6 +110,7 @@ private:
   std::mutex lifecycleMutex_;
   std::atomic<bool> running_{false};
   std::thread worker_;
+  std::thread applyWorker_;
   mutable std::mutex workerFailureMutex_;
   std::optional<std::string> workerFailure_;
   std::atomic<std::int64_t> electionDeadlineMillis_{0};

@@ -3,18 +3,22 @@
 #include "raft/IRaftStorage.h"
 #include "raft/RaftTypes.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace cppcache::raft {
 
-// Raft protocol state machine with no threads, timers or network. All state is
-// guarded by one mutex, and persistent state is saved through IRaftStorage
-// before a call returns.
+// Raft protocol state machine. A single writer persists full state images in
+// order. Protocol replies and application wait for the required durable state.
 class RaftCore {
 public:
   // Upper bounds for one AppendEntries request, so a lagging follower is
@@ -26,8 +30,11 @@ public:
 
   RaftCore(NodeId id, std::vector<NodeId> peers,
            std::shared_ptr<IRaftStorage> storage);
+  ~RaftCore();
 
   RequestVoteRequest startElection();
+  std::optional<RequestVoteRequest>
+  tryStartElection(const std::function<bool()> &deadlineElapsed);
   RequestVoteResponse handleRequestVote(const RequestVoteRequest &request);
   bool recordVote(NodeId peer, const RequestVoteResponse &response,
                   std::optional<Term> requestTerm = std::nullopt);
@@ -35,10 +42,12 @@ public:
   std::optional<AppendEntriesRequest> makeAppendEntries(NodeId peer) const;
   AppendEntriesResponse
   handleAppendEntries(const AppendEntriesRequest &request);
+  bool canRefreshElectionDeadline(const AppendEntriesRequest &request) const;
   // Returns true if this reply advanced the commit index.
   bool recordAppendEntriesResponse(NodeId peer,
                                    const AppendEntriesRequest &request,
-                                   const AppendEntriesResponse &response);
+                                   const AppendEntriesResponse &response,
+                                   bool deferPersistence = false);
 
   std::optional<InstallSnapshotRequest> makeInstallSnapshot(NodeId peer) const;
   InstallSnapshotResponse
@@ -48,6 +57,9 @@ public:
                                      const InstallSnapshotResponse &response);
 
   std::optional<LogPosition> append(const storage::KvCommand &command);
+  bool usesAsyncStorage() const noexcept { return storageWorker_.joinable(); }
+  void drainStorage();
+  bool waitForCommitted(std::chrono::milliseconds timeout);
   std::vector<CommittedEntry> takeCommitted();
   void compact(LogIndex lastIncludedIndex, const std::string &snapshot);
 
@@ -70,14 +82,22 @@ public:
   std::string snapshot() const;
 
 private:
+  using StateLock = std::unique_lock<std::mutex>;
   Term termAt(LogIndex index) const;
   std::size_t offsetOf(LogIndex index) const;
   LogIndex lastLogIndexLocked() const;
   Term lastLogTermLocked() const;
-  void persistLocked();
+  void runStorage();
+  PersistedRaftState captureStateLocked() const;
+  void markDurableLocked(const PersistedRaftState &state);
+  void schedulePersistenceLocked();
+  void waitForPersistence(StateLock &lock);
+  void persistLocked(StateLock &lock);
+  void observeTerm(Term term);
+  RequestVoteRequest startElectionLocked(StateLock &lock);
   void requireUsableLocked() const;
   void stepDownLocked(Term term, std::optional<NodeId> leader);
-  void becomeLeaderLocked();
+  void becomeLeaderLocked(StateLock &lock);
   void advanceCommitIndexLocked();
 
   NodeId id_;
@@ -85,6 +105,19 @@ private:
   std::shared_ptr<IRaftStorage> storage_;
 
   mutable std::mutex mutex_;
+  // A mutation may wait for disk with mutex_ released. Keep other persistent
+  // mutations out until its reply has been constructed.
+  std::mutex mutationMutex_;
+  std::condition_variable persistenceChanged_;
+  std::thread storageWorker_;
+  bool storageStopping_{false};
+  bool persistencePending_{false};
+  std::exception_ptr storageFailure_;
+  Term durableTerm_{0};
+  Term observedTerm_{0};
+  LogIndex durableLastIndex_{0};
+  LogIndex durableCommitIndex_{0};
+  LogIndex durableSnapshotIndex_{0};
   Term currentTerm_{0};
   std::optional<NodeId> votedFor_;
   Role role_{Role::Follower};

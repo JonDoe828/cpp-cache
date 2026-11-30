@@ -83,6 +83,8 @@ void RaftNode::start() {
       peer.voting = std::thread([this, id = peer.id] { runVoting(id); });
     }
     worker_ = std::thread(&RaftNode::run, this);
+    if (core_.usesAsyncStorage())
+      applyWorker_ = std::thread(&RaftNode::runApply, this);
   } catch (...) {
     signalStop();
     joinWorkers();
@@ -109,12 +111,15 @@ void RaftNode::signalStop() {
 void RaftNode::joinWorkers() {
   if (worker_.joinable())
     worker_.join();
+  if (applyWorker_.joinable())
+    applyWorker_.join();
   for (auto &peer : peerWorkers_) {
     if (peer.replication.joinable())
       peer.replication.join();
     if (peer.voting.joinable())
       peer.voting.join();
   }
+  core_.drainStorage();
 }
 
 std::optional<std::string> RaftNode::workerFailure() const {
@@ -132,9 +137,11 @@ RaftNode::handleRequestVote(const RequestVoteRequest &request) {
 
 AppendEntriesResponse
 RaftNode::handleAppendEntries(const AppendEntriesRequest &request) {
-  const Term before = core_.currentTerm();
+  // A current leader can renew the deadline while this RPC waits for disk.
+  if (core_.canRefreshElectionDeadline(request))
+    resetElectionDeadline();
   auto response = core_.handleAppendEntries(request);
-  if (request.term >= before)
+  if (request.term == response.term)
     resetElectionDeadline();
   if (response.success)
     applyCommitted();
@@ -297,6 +304,21 @@ void RaftNode::run() {
   }
 }
 
+void RaftNode::runApply() {
+  try {
+    while (running_.load()) {
+      if (core_.waitForCommitted(options_.tickInterval) && running_.load()) {
+        applyCommitted();
+        replicationChanged_.notify_all();
+      }
+    }
+  } catch (const std::exception &error) {
+    recordWorkerFailure(error.what());
+  } catch (...) {
+    recordWorkerFailure("unknown error");
+  }
+}
+
 void RaftNode::recordWorkerFailure(std::string message) {
   std::lock_guard<std::mutex> lock(workerFailureMutex_);
   if (!workerFailure_)
@@ -307,12 +329,14 @@ void RaftNode::recordWorkerFailure(std::string message) {
 void RaftNode::runElection() {
   {
     std::lock_guard<std::mutex> lock(replicationMutex_);
-    // The previous election may have just won while the timer was firing.
-    if (!running_.load() || core_.role() == Role::Leader ||
-        nowMillis() < electionDeadlineMillis_.load())
+    // A heartbeat may have refreshed the deadline after the timer fired.
+    auto request = core_.tryStartElection([this] {
+      return running_.load() && nowMillis() >= electionDeadlineMillis_.load();
+    });
+    if (!request)
       return;
     resetElectionDeadline();
-    pendingElection_ = core_.startElection();
+    pendingElection_ = std::move(request);
   }
   electionChanged_.notify_all();
   if (core_.hasMajority(1)) {
@@ -428,10 +452,12 @@ void RaftNode::replicatePeer(PeerWorker &peer) {
     const auto response = activeTransport->appendEntries(peer.id, *request);
     if (!response)
       return;
+    const bool asyncStorage = core_.usesAsyncStorage();
     const bool commitAdvanced =
-        core_.recordAppendEntriesResponse(peer.id, *request, *response);
+        core_.recordAppendEntriesResponse(peer.id, *request, *response,
+                                          asyncStorage);
     if (response->success && response->term == term) {
-      bool notifyReaders = commitAdvanced;
+      bool notifyReaders = commitAdvanced && !asyncStorage;
       {
         std::lock_guard<std::mutex> lock(replicationMutex_);
         if (peer.confirmedTerm != term ||
@@ -443,7 +469,7 @@ void RaftNode::replicatePeer(PeerWorker &peer) {
       }
       if (notifyReaders)
         replicationChanged_.notify_all();
-      if (commitAdvanced)
+      if (commitAdvanced && !asyncStorage)
         applyCommitted();
       if (response->matchIndex >= core_.lastLogIndex())
         return;
