@@ -111,14 +111,14 @@ p1.v("p1-title", L(`<font style="font-size:20px"><b>cpp-cache 集群总览</b></
 p1.v("p1-client", L(box("客户端", "cpp_cache_cli → TcpKvClient：先试上次的 Leader，选举期间每 50 ms 重试"),
   box("Client", "cpp_cache_cli → TcpKvClient: tries the last known leader first, retries every 50 ms during an election")), S.client, 330, 70, 640, 80);
 p1.v("p1-cluster", L(
-  "<b>cpp-cache 集群</b>（Raft，3 个节点，成员固定）<br>跨节点并行发送 RequestVote 和 AppendEntries",
-  "<b>cpp-cache cluster</b> (Raft, 3 nodes, static membership)<br>Parallel RequestVote and AppendEntries across peers"), S.layerLeft, 40, 240, 1220, 250);
-p1.v("p1-n2", L(box("节点 2 · Follower", "127.0.0.1:7002<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
-  box("Node 2 · Follower", "127.0.0.1:7002<br>Raft + KV state machine + local cache (auto policy)")), S.module, 80, 310, 260, 140);
-p1.v("p1-n1", L(box("节点 1 · Leader", "127.0.0.1:7001<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
-  box("Node 1 · Leader", "127.0.0.1:7001<br>Raft + KV state machine + local cache (auto policy)")), S.module, 520, 310, 260, 140);
-p1.v("p1-n3", L(box("节点 3 · Follower", "127.0.0.1:7003<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
-  box("Node 3 · Follower", "127.0.0.1:7003<br>Raft + KV state machine + local cache (auto policy)")), S.module, 960, 310, 260, 140);
+  "<b>cpp-cache 集群</b>（Raft，3 个节点，成员固定）<br>各节点分开 KV 与 Raft 端口，跨节点并行发送 RequestVote 和 AppendEntries",
+  "<b>cpp-cache cluster</b> (Raft, 3 nodes, static membership)<br>Separate KV and Raft ports on each node. Parallel RequestVote and AppendEntries across peers."), S.layerLeft, 40, 240, 1220, 250);
+p1.v("p1-n2", L(box("节点 2 · Follower", "KV 127.0.0.1:7002<br>Raft 127.0.0.1:7102<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 2 · Follower", "KV 127.0.0.1:7002<br>Raft 127.0.0.1:7102<br>Raft + KV state machine + local cache (auto policy)")), S.module, 80, 310, 260, 140);
+p1.v("p1-n1", L(box("节点 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>Raft + KV state machine + local cache (auto policy)")), S.module, 520, 310, 260, 140);
+p1.v("p1-n3", L(box("节点 3 · Follower", "KV 127.0.0.1:7003<br>Raft 127.0.0.1:7103<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
+  box("Node 3 · Follower", "KV 127.0.0.1:7003<br>Raft 127.0.0.1:7103<br>Raft + KV state machine + local cache (auto policy)")), S.module, 960, 310, 260, 140);
 p1.v("p1-disk", L("<b>本地磁盘</b>（每个节点一个 Raft 状态文件：任期、投票、提交位置、快照、日志）",
   "<b>Local disk</b> (one Raft state file per node: term, vote, commit index, snapshot, log)"), S.layerLeft, 40, 560, 1220, 180);
 p1.v("p1-f2", box("data/node2.raft"), S.file, 110, 615, 200, 100);
@@ -145,10 +145,10 @@ p1.v("p1-note", L(
 // ---------------- Page 2: module layers inside one node ----------------
 const p2 = new Page("layers", L("2 模块分层", "2 Module layers"));
 p2.v("p2-frame", L("<b>cpp_cache_node 模块分层</b>（单个节点进程，上层调用下层）",
-  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 820);
-p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 740);
-p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 740);
-const sideY = [130, 300, 470, 640];
+  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 980);
+p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 900);
+p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 900);
+const sideY = [130, 350, 570, 790];
 [["cpp_cache_cli", L("命令行客户端", "Command-line client")],
  ["TcpKvClient", L("找 Leader、重试，重试带同一 requestId", "Finds the leader; retries reuse the same requestId")],
  ["raft_benchmark", L("三节点写吞吐与故障切换耗时", "3-node write throughput and failover time")],
@@ -160,34 +160,53 @@ const sideY = [130, 300, 470, 640];
  ["GitHub Actions CI", L("Release / TSan / ASan 三套构建", "Release, TSan and ASan builds")]]
   .forEach(([n, d], i) => p2.v(`p2-qa${i}`, box(n, d), S.module, 1300, sideY[i], 180, 120));
 
-const row = (id, title, x, y, w, items, boxW) => {
-  p2.v(id, title, S.layer, x, y, w, 130);
+const row = (id, title, x, y, w, items, boxW, height = 130) => {
+  p2.v(id, title, S.layer, x, y, w, height);
   const gap = items.length > 1 ? (w - 40 - items.length * boxW) / (items.length - 1) : 0;
   items.forEach(([n, d], i) => p2.v(`${id}-${i}`, box(n, d), S.module, x + 20 + i * (boxW + gap), y + 44, boxW, 70));
 };
 row("p2-net", L("网络层 · raft_lib", "Network · raft_lib"), 280, 80, 980, [
-  ["TcpTransport", L("收发 Raft RPC 与客户端请求，有界队列", "Raft RPCs and client requests, bounded queues")],
-  ["TcpProtocol", L("长度前缀帧编解码", "Length-prefixed frame codec")],
-  ["TcpSocket", L("POSIX socket，带超时", "POSIX sockets with deadlines")],
-  ["InProcessTransport", L("同进程直连，测试时注入断网", "In-process calls, injectable partitions for tests")]], 220);
-row("p2-raft", L("共识层 · raft_lib", "Consensus · raft_lib"), 280, 230, 980, [
+  ["TcpTransport", L("双端口模式下两个入口各用一个实例", "One instance per ingress in split mode")],
+  ["TcpProtocol", L("Raft 和 KV 消息正文编解码", "Raft and KV payload codec")],
+  ["TcpSocket", L("长度前缀帧，出站 I/O 用 poll 等待", "Length-prefixed frames, poll for outbound I/O")],
+  ["InProcessTransport", L("同进程直连，测试时注入断网", "In-process calls, injectable partitions for tests")]], 220, 290);
+p2.v("p2-rx-title", L("<b>配置 --peer-listen 后，每个端口各有一个 Reactor</b>",
+  "<b>With --peer-listen, each port has its own Reactor</b>"),
+  S.text, 300, 207, 940, 24);
+const receivePath = (id, y, listener, workers) => {
+  const steps = [listener,
+    [L("独立接收线程", "Dedicated receive thread"),
+      L("Linux epoll · POSIX poll<br>非阻塞 recv，按连接续读半包", "Linux epoll · POSIX poll<br>Non-blocking recv, tracks partial frames")],
+    [L("独立接收限额", "Independent ingress limits"),
+      L("连接、缓冲区与完整帧队列", "Connections, buffers and frame queue")],
+    workers,
+  ].map(([name, description], i) => p2.v(`${id}-${i}`, box(name, description), S.module, 300 + i * 240, y, 220, 56));
+  for (let i = 1; i < steps.length; ++i) p2.e(steps[i - 1], steps[i], "", { atY: y + 28 });
+};
+receivePath("p2-rx-kv", 235,
+  [L("客户端端口", "Client port"), L("--listen · KV 请求", "--listen · KV requests")],
+  [L("KV 工作线程", "KV workers"), L("执行客户端读写", "Handles client reads and writes")]);
+receivePath("p2-rx-peer", 303,
+  [L("Raft 节点端口", "Raft peer port"), L("--peer-listen · 节点间 RPC", "--peer-listen · Peer RPCs")],
+  [L("Raft RPC 工作线程", "Raft RPC workers"), L("投票、心跳、日志复制、快照", "Votes, heartbeats, replication, snapshots")]);
+row("p2-raft", L("共识层 · raft_lib", "Consensus · raft_lib"), 280, 390, 980, [
   ["RaftNode", L("选举与心跳定时<br>每个对端各有投票线程和复制线程<br>提交后按序应用，读请求需多数派确认",
     "Election and heartbeat timers<br>Separate vote and replication workers per peer<br>Ordered apply and quorum-confirmed reads")],
   ["RaftCore", L("纯协议状态机：选举、日志一致性、多数派提交、快照",
     "Protocol state machine: election, log consistency, majority commit, snapshots")]], 460);
-row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 280, 380, 480, [
+row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 280, 540, 480, [
   ["KvStateMachine", L("确定性 apply，按 clientId 去重", "Deterministic apply, dedup by clientId")],
   ["KvCodec", L("命令与快照编码", "Command and snapshot encoding")]], 210);
-row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 380, 480, [
+row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 540, 480, [
   ["FileRaftStorage", L("临时文件 + fsync + rename", "Temp file + fsync + rename")],
   ["MemoryRaftStorage", L("只放内存，测试与基准用", "In memory, for tests and benchmarks")]], 210);
-row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_lib · IKvStore"), 280, 530, 980, [
+row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_lib · IKvStore"), 280, 690, 980, [
   ["CachedKvStore", L("IKvStore 装饰器：读先查缓存，未命中回源；写、删、恢复前先失效",
     "IKvStore decorator: cache first, read-through on miss; invalidates before write, erase, restore")],
   [L("Auto 选策略", "Auto policy"), L("默认从 LRU-K 起步<br>每 4,096 条样本回放六种策略<br>读命中数更高才切换",
     "Starts with LRU-K<br>Replays 6 policies per 4,096 sampled operations<br>Switches only for more read hits")],
   ["InMemoryKvStore", L("哈希表 + 读写锁，权威数据", "Hash map + reader-writer lock, authoritative data")]], 300);
-row("p2-cache", L("缓存层 · cache_lib（header-only）· ICachePolicy", "Cache · cache_lib (header-only) · ICachePolicy"), 280, 680, 980, [
+row("p2-cache", L("缓存层 · cache_lib（header-only）· ICachePolicy", "Cache · cache_lib (header-only) · ICachePolicy"), 280, 840, 980, [
   ["LruCache", L("哈希表 + 双向链表", "Hash map + doubly linked list")],
   ["LfuCache", L("频次桶，带老化", "Frequency buckets with aging")],
   ["ArcCache", L("自适应，带幽灵表", "Adaptive, with ghost lists")],

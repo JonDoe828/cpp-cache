@@ -21,11 +21,12 @@ namespace cppcache::raft {
 
 class RaftNode;
 
-// IRaftTransport over TCP, and the server side that feeds inbound RPCs and
-// client requests to the attached RaftNode. Runs one receive thread, a pool of
-// Raft RPC workers and a smaller pool of client-request workers.
+// IRaftTransport over TCP. Each listener has its own receive thread, limits
+// and worker queues for the traffic it serves.
 class TcpTransport final : public IRaftTransport {
 public:
+  enum class Traffic { Shared, Raft, Client };
+
   TcpTransport(
       NodeId localId, Endpoint listenEndpoint,
       std::unordered_map<NodeId, Endpoint> peers,
@@ -33,7 +34,7 @@ public:
   ~TcpTransport() override;
 
   void attach(RaftNode *node);
-  void start();
+  void start(Traffic traffic = Traffic::Shared);
   void stop();
 
   std::optional<RequestVoteResponse>
@@ -64,7 +65,7 @@ private:
   std::optional<std::string> call(NodeId target, std::uint8_t type,
                                   const std::string &payload,
                                   std::uint8_t expectedResponse);
-  void receiveLoop();
+  void receiveLoop(Traffic traffic);
   void workerLoop();
   void clientWorkerLoop();
   bool handleConnection(const Connection &connection);

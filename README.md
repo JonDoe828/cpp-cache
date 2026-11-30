@@ -52,13 +52,14 @@ The diagrams are draw.io files: [English](docs/architecture-sketch-en.drawio)
 and [Chinese](docs/architecture.drawio). The PNG files embed the diagram, so
 draw.io can also open them for editing.
 
-The call path between the main classes:
+The call path with separate client and Raft peer endpoints:
 
 ```mermaid
 flowchart LR
-    Client[cpp_cache_cli / TcpKvClient] -->|client RPC| Transport[TcpTransport]
-    Peer[Peer Raft nodes] <-->|RequestVote / AppendEntries / InstallSnapshot| Transport
-    Transport <--> Node[RaftNode]
+    Client[cpp_cache_cli / TcpKvClient] -->|client RPC| ClientTransport[TcpTransport Client]
+    Peer[Peer Raft nodes] <-->|RequestVote / AppendEntries / InstallSnapshot| PeerTransport[TcpTransport Raft]
+    ClientTransport --> Node[RaftNode]
+    PeerTransport <--> Node
     Node -->|consensus state| Core[RaftCore]
     Core -->|term, vote, log, snapshot| RaftStorage[FileRaftStorage]
     Node -->|committed commands| StateMachine[KvStateMachine]
@@ -79,7 +80,9 @@ flowchart LR
   repair, persistence, and snapshot compaction/installation.
 - `RaftNode` requests votes and replicates logs independently to each peer,
   applies committed commands, and serves quorum-confirmed reads.
-- `TcpTransport` accepts bounded, length-prefixed Raft and client RPC over TCP.
+- `TcpTransport` accepts bounded, length-prefixed RPCs. With `--peer-listen`,
+  client and peer listeners have independent receive loops, connection limits,
+  frame buffers, and worker queues. Each accepts only its own request types.
 - `TcpKvClient` discovers the current leader and exposes the client-side KV API.
 - `FileRaftStorage` atomically replaces and synchronizes durable Raft state.
 
@@ -99,11 +102,11 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   and subsequent TCP reads of the full value can time out.
 - Each RPC opens a new TCP connection. Persistent peer connections and
   connection pooling are outside the current scope.
-- One receive thread uses level-triggered `epoll` on Linux and `poll` on other
-  POSIX systems to assemble frames from multiple connections with deadlines.
-  A fixed-size worker pool dispatches complete frames and hands KV requests to
-  a separate pool. Connection counts and buffered bytes are bounded. Queueing
-  time counts against the request's timeout.
+- Each listener has one receive thread using level-triggered `epoll` on Linux
+  and `poll` on other POSIX systems. A worker pool dispatches complete frames and
+  hands KV requests to dedicated KV workers. Pending connections, buffered
+  frame bytes, and KV queue size are bounded. Queueing time counts against the
+  request's timeout.
 - Elections do not use PreVote. A node that was partitioned keeps starting
   elections and raising its term; when it reconnects, the higher term forces
   the current leader to step down and triggers an unnecessary election.
@@ -484,23 +487,30 @@ aging threshold. The three K variants share an admission rule. They hold
 candidate keys and values in a history bounded by `--cache-capacity` and
 move a candidate into the main cache on its second access.
 
-Start each command in a separate terminal. All three nodes select their policy
-automatically.
+Start each command in a separate terminal. `--listen` accepts client RPCs and
+`--peer-listen` accepts Raft RPCs. Each `--peer` points to that member's Raft
+endpoint. All three nodes select their cache policy automatically.
 
 ```bash
 ./build/cpp_cache_node --id 1 --listen 127.0.0.1:7001 \
-  --peer 2=127.0.0.1:7002 --peer 3=127.0.0.1:7003 --data data/node1.raft
+  --peer-listen 127.0.0.1:7101 \
+  --peer 2=127.0.0.1:7102 --peer 3=127.0.0.1:7103 --data data/node1.raft
 
 ./build/cpp_cache_node --id 2 --listen 127.0.0.1:7002 \
-  --peer 1=127.0.0.1:7001 --peer 3=127.0.0.1:7003 --data data/node2.raft
+  --peer-listen 127.0.0.1:7102 \
+  --peer 1=127.0.0.1:7101 --peer 3=127.0.0.1:7103 --data data/node2.raft
 
 ./build/cpp_cache_node --id 3 --listen 127.0.0.1:7003 \
-  --peer 1=127.0.0.1:7001 --peer 2=127.0.0.1:7002 --data data/node3.raft
+  --peer-listen 127.0.0.1:7103 \
+  --peer 1=127.0.0.1:7101 --peer 2=127.0.0.1:7102 --data data/node3.raft
 ```
 
-Use any node address. The CLI shares a three-second budget across socket I/O
-and retries, which is normally enough to ride out a leader election. Hostname
-lookup uses the system's synchronous resolver.
+Omit `--peer-listen` to serve both kinds of RPC on `--listen`, with `--peer`
+pointing to the other nodes' shared endpoints.
+
+Use the client addresses with the CLI. It shares a three-second budget across
+socket I/O and retries, which is normally enough to ride out a leader election.
+Hostname lookup uses the system's synchronous resolver.
 
 ```bash
 SERVERS=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +21,9 @@
 namespace {
 
 using CachePolicy = cppcache::storage::CachedKvStore::Policy;
+using cppcache::raft::Endpoint;
+using cppcache::raft::NodeId;
+using cppcache::raft::TcpTransport;
 
 struct CachePolicyOption {
   std::string_view name;
@@ -58,9 +62,10 @@ volatile std::sig_atomic_t stopRequested = 0;
 void requestStop(int) { stopRequested = 1; }
 
 struct Configuration {
-  cppcache::raft::NodeId id{0};
-  cppcache::raft::Endpoint listen;
-  std::unordered_map<cppcache::raft::NodeId, cppcache::raft::Endpoint> peers;
+  NodeId id{0};
+  Endpoint listen;
+  std::optional<Endpoint> peerListen;
+  std::unordered_map<NodeId, Endpoint> peers;
   std::string dataPath;
   std::size_t cacheCapacity{1024};
   CachePolicyOption cachePolicy{kDefaultCachePolicy};
@@ -78,6 +83,8 @@ Configuration parseArguments(int argc, char **argv) {
       configuration.id = static_cast<cppcache::raft::NodeId>(std::stoul(value));
     } else if (option == "--listen") {
       configuration.listen = cppcache::raft::parseEndpoint(value);
+    } else if (option == "--peer-listen") {
+      configuration.peerListen = cppcache::raft::parseEndpoint(value);
     } else if (option == "--peer") {
       const auto separator = value.find('=');
       if (separator == std::string::npos)
@@ -101,6 +108,11 @@ Configuration parseArguments(int argc, char **argv) {
   if (configuration.id == 0 || configuration.listen.port == 0 ||
       configuration.dataPath.empty())
     throw std::invalid_argument("--id, --listen and --data are required");
+  if (configuration.peerListen &&
+      configuration.peerListen->host == configuration.listen.host &&
+      configuration.peerListen->port == configuration.listen.port)
+    throw std::invalid_argument(
+        "--peer-listen and --listen must use different endpoints");
   configuration.peers.erase(configuration.id);
   return configuration;
 }
@@ -127,10 +139,20 @@ int main(int argc, char **argv) {
     options.snapshotThreshold = configuration.snapshotThreshold;
     cppcache::raft::RaftNode node(configuration.id, peerIds, raftStorage,
                                   std::move(stateMachine), options);
-    auto transport = std::make_shared<cppcache::raft::TcpTransport>(
-        configuration.id, configuration.listen, configuration.peers);
+    const auto raftEndpoint =
+        configuration.peerListen.value_or(configuration.listen);
+    auto transport = std::make_shared<TcpTransport>(
+        configuration.id, raftEndpoint,
+        configuration.peers);
     transport->attach(&node);
     node.setTransport(transport);
+    std::unique_ptr<TcpTransport> clientTransport;
+    if (configuration.peerListen) {
+      clientTransport = std::make_unique<TcpTransport>(
+          configuration.id, configuration.listen,
+          std::unordered_map<NodeId, Endpoint>{});
+      clientTransport->attach(&node);
+    }
 
     const bool automatic =
         configuration.cachePolicy.policy == CachePolicy::Auto;
@@ -138,10 +160,15 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, requestStop);
     std::signal(SIGTERM, requestStop);
     try {
-      transport->start();
+      transport->start(clientTransport ? TcpTransport::Traffic::Raft
+                                       : TcpTransport::Traffic::Shared);
+      if (clientTransport)
+        clientTransport->start(TcpTransport::Traffic::Client);
       node.start();
     } catch (...) {
       // TCP handlers hold a raw pointer to this node.
+      if (clientTransport)
+        clientTransport->stop();
       transport->stop();
       throw;
     }
@@ -149,6 +176,9 @@ int main(int argc, char **argv) {
               << configuration.listen.host << ':' << configuration.listen.port
               << '\n'
               << "cache policy " << configuration.cachePolicy.name << '\n';
+    if (configuration.peerListen)
+      std::cout << "Raft peers listening on " << configuration.peerListen->host
+                << ':' << configuration.peerListen->port << '\n';
     if (automatic)
       std::cout << "active cache policy " << cachePolicyName(activePolicy)
                 << std::endl;
@@ -164,6 +194,8 @@ int main(int argc, char **argv) {
       }
     }
     node.stop();
+    if (clientTransport)
+      clientTransport->stop();
     transport->stop();
     if (const auto failure = node.workerFailure()) {
       std::cerr << "node worker failed: " << *failure << '\n';

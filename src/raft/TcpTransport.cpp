@@ -82,7 +82,7 @@ void TcpTransport::attach(RaftNode *node) {
   node_ = node;
 }
 
-void TcpTransport::start() {
+void TcpTransport::start(Traffic traffic) {
   if (!node_)
     throw std::logic_error("attach a Raft node before starting TCP transport");
   bool expected = false;
@@ -91,7 +91,9 @@ void TcpTransport::start() {
   listenSocket_ = tcp::createListener(listenEndpoint_);
   if (listenSocket_ < 0) {
     running_.store(false);
-    throw std::runtime_error("failed to listen on TCP endpoint");
+    throw std::runtime_error("failed to listen on TCP endpoint " +
+                             listenEndpoint_.host + ':' +
+                             std::to_string(listenEndpoint_.port));
   }
 #ifdef __linux__
   epollFd_ = ::epoll_create1(EPOLL_CLOEXEC);
@@ -106,11 +108,15 @@ void TcpTransport::start() {
                             "failed to monitor TCP listener");
   }
 #endif
-  for (int index = 0; index < kRaftRpcWorkerCount; ++index)
+  const int dispatchWorkers =
+      traffic == Traffic::Client ? 1 : kRaftRpcWorkerCount;
+  for (int index = 0; index < dispatchWorkers; ++index)
     workers_.emplace_back(&TcpTransport::workerLoop, this);
-  for (int index = 0; index < kClientWorkerCount; ++index)
-    clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
-  receiveThread_ = std::thread(&TcpTransport::receiveLoop, this);
+  if (traffic != Traffic::Raft) {
+    for (int index = 0; index < kClientWorkerCount; ++index)
+      clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
+  }
+  receiveThread_ = std::thread(&TcpTransport::receiveLoop, this, traffic);
 }
 
 void TcpTransport::stop() {
@@ -199,7 +205,7 @@ std::optional<std::string> TcpTransport::call(NodeId target, std::uint8_t type,
                            expectedResponse);
 }
 
-void TcpTransport::receiveLoop() {
+void TcpTransport::receiveLoop(Traffic traffic) {
   struct PendingConnection {
     Connection connection;
     std::array<char, sizeof(std::uint32_t) + 1> header{};
@@ -208,8 +214,11 @@ void TcpTransport::receiveLoop() {
   };
   std::unordered_map<int, PendingConnection> pending;
   const auto frameTimeout = rpcTimeout_ + kAcceptedSocketTimeoutMargin;
+  const std::size_t inboundBudget = traffic == Traffic::Client
+                                        ? tcp::kMaxFrameSize
+                                        : kMaxInboundFrameBytes;
 
-  const auto readFrame = [this](PendingConnection &reader) {
+  const auto readFrame = [this, traffic, inboundBudget](PendingConnection &reader) {
     auto &connection = reader.connection;
     if (reader.headerOffset < reader.header.size()) {
       const auto status = readChunk(connection.socket, reader.header.data(),
@@ -225,13 +234,19 @@ void TcpTransport::receiveLoop() {
       if (status != ReadStatus::Complete)
         return status;
       connection.type = static_cast<std::uint8_t>(reader.header.back());
+      const bool raftRequest = connection.type == tcp::kRequestVote ||
+                               connection.type == tcp::kAppendEntries ||
+                               connection.type == tcp::kInstallSnapshot;
+      if ((traffic == Traffic::Raft && !raftRequest) ||
+          (traffic == Traffic::Client && connection.type != tcp::kClientRequest))
+        return ReadStatus::Failed;
       if (size > tcp::frameSizeLimit(connection.type))
         return ReadStatus::Failed;
       const std::size_t payloadSize = size - 1;
       // Leave room for small RPCs if large frames use up their buffer budget.
       constexpr auto smallFrameHeadroom =
           kSmallFrameBytes * kMaxPendingConnections;
-      const auto limit = kMaxInboundFrameBytes +
+      const auto limit = inboundBudget +
                          (payloadSize <= kSmallFrameBytes ? smallFrameHeadroom
                                                          : 0);
       const auto buffered = inboundFrameBytes_.load(std::memory_order_relaxed);

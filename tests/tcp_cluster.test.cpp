@@ -323,6 +323,73 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
   CHECK_FALSE(node.localRead("expired"));
 }
 
+TEST_CASE("Separate TCP ingress preserves Raft heartbeats under client load",
+          "[raft][tcp][integration]") {
+  const Endpoint raftEndpoint{"127.0.0.1", availablePort()};
+  RaftNodeOptions options;
+  options.electionTimeout = 75ms;
+  RaftNode node(
+      2, {1}, std::make_shared<MemoryRaftStorage>(),
+      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
+      options);
+  node.setTransport(std::make_shared<PausedReplication>());
+  TcpTransport peerIngress(2, raftEndpoint, {}, 5s);
+  peerIngress.attach(&node);
+  peerIngress.start(TcpTransport::Traffic::Raft);
+  const Endpoint clientEndpoint{"127.0.0.1", availablePort()};
+  TcpTransport clientIngress(2, clientEndpoint, {}, 5s);
+  clientIngress.attach(&node);
+  clientIngress.start(TcpTransport::Traffic::Client);
+  node.start();
+  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }));
+
+  TcpKvClient client({clientEndpoint}, 1s);
+  REQUIRE(client.put("key", "value", "split-client", 1).status ==
+          ClientStatus::Committed);
+  CHECK(client.get("key").value == "value");
+
+  const auto currentTerm = node.currentTerm();
+  const auto heartbeat = tcp::encode(
+      cppcache::raft::AppendEntriesRequest{currentTerm + 1, 1, 0, 0, {}, 0});
+  CHECK_FALSE(tcp::callEndpoint(clientEndpoint, 1s, tcp::kAppendEntries,
+                                heartbeat, tcp::kAppendEntriesResponse));
+  CHECK(node.currentTerm() == currentTerm);
+  const auto wrongPortWrite = tcp::encode(tcp::ClientWireRequest{
+      false,
+      {cppcache::storage::KvOperation::Put, "wrong-port", "value", "misrouted",
+       1},
+      1000});
+  CHECK_FALSE(tcp::callEndpoint(raftEndpoint, 1s, tcp::kClientRequest,
+                                wrongPortWrite, tcp::kClientResponse));
+  CHECK_FALSE(node.localRead("wrong-port"));
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(clientEndpoint.port);
+  const std::array<LoopbackSocket, 128> pending;
+  const char firstLengthByte = 0;
+  for (const auto &socket : pending) {
+    REQUIRE(::connect(socket.get(), reinterpret_cast<sockaddr *>(&address),
+                      sizeof(address)) == 0);
+    REQUIRE(::send(socket.get(), &firstLengthByte, 1, MSG_NOSIGNAL) == 1);
+  }
+
+  // Observe the listener reject one more connection before trying the peer port.
+  const LoopbackSocket overflow;
+  REQUIRE(::connect(overflow.get(), reinterpret_cast<sockaddr *>(&address),
+                    sizeof(address)) == 0);
+  pollfd rejected{overflow.get(), POLLIN, 0};
+  REQUIRE(::poll(&rejected, 1, 1000) == 1);
+  char ignored;
+  REQUIRE(::recv(overflow.get(), &ignored, 1, MSG_DONTWAIT) == 0);
+
+  const auto reply = tcp::callEndpoint(raftEndpoint, 1s, tcp::kAppendEntries,
+                                      heartbeat, tcp::kAppendEntriesResponse);
+  REQUIRE(reply);
+  CHECK(tcp::decodeAppendEntriesResponse(*reply).success);
+}
+
 TEST_CASE("TCP can carry a snapshot at the persistent payload limit",
           "[raft][tcp][snapshot]") {
   struct SocketPair {
