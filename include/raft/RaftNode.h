@@ -86,8 +86,22 @@ private:
     std::uint64_t confirmedGeneration{0};
   };
 
+  struct PendingAppend {
+    storage::KvCommand command;
+    Term term;
+    std::chrono::steady_clock::time_point deadline;
+    std::optional<LogPosition> position;
+    bool ready{false};
+  };
+
   void run();
   void runApply();
+  void runWriteGroups();
+  void publishAppends(const std::vector<std::shared_ptr<PendingAppend>> &batch,
+                      std::optional<LogPosition> first);
+  std::optional<LogPosition>
+  enqueueAppend(const storage::KvCommand &command, Term term,
+                std::chrono::steady_clock::time_point deadline);
   void runElection();
   void runVoting(NodeId peer);
   void runReplication(PeerWorker &peer);
@@ -111,6 +125,12 @@ private:
   std::atomic<bool> running_{false};
   std::thread worker_;
   std::thread applyWorker_;
+  std::thread groupWorker_;
+  std::mutex appendMutex_;
+  std::condition_variable appendQueued_;
+  std::condition_variable appendCompleted_;
+  std::vector<std::shared_ptr<PendingAppend>> appendQueue_;
+  std::size_t queuedAppendBytes_{0};
   mutable std::mutex workerFailureMutex_;
   std::optional<std::string> workerFailure_;
   std::atomic<std::int64_t> electionDeadlineMillis_{0};
@@ -124,12 +144,15 @@ private:
   std::vector<PeerWorker> peerWorkers_;
   std::uint64_t replicationGeneration_{0};
   std::mutex applyMutex_;
+  // Core may call into result registration. Release this lock before calling
+  // back into Core, and keep it out of storage and state-machine work.
+  std::mutex resultMutex_;
   std::condition_variable appliedChanged_;
   using SubmissionKey = std::pair<LogIndex, Term>;
-  // Registered under applyMutex_ before the entry can be applied. An empty
+  // Registered under resultMutex_ before the entry can be applied. An empty
   // result means the caller is still waiting for this (index, term).
   std::map<SubmissionKey, std::optional<storage::ApplyResult>> pendingResults_;
-  LogIndex appliedIndex_{0};
+  std::atomic<LogIndex> appliedIndex_{0};
   LogIndex lastSnapshotAttemptIndex_{0};
 
   std::mutex electionRandomMutex_;

@@ -396,17 +396,34 @@ void RaftCore::recordInstallSnapshotResponse(
 }
 
 std::optional<LogPosition> RaftCore::append(const storage::KvCommand &command) {
+  auto entry = command;
+  return appendBatch(std::span(&entry, 1));
+}
+
+std::optional<LogPosition>
+RaftCore::appendBatch(std::span<storage::KvCommand> commands,
+                      std::optional<Term> expectedTerm,
+                      const std::function<void(LogPosition)> &onAppended) {
   std::lock_guard<std::mutex> operation(mutationMutex_);
   StateLock lock(mutex_);
   waitForPersistence(lock);
-  if (role_ != Role::Leader || currentTerm_ < observedTerm_)
+  if (commands.empty() || role_ != Role::Leader || currentTerm_ < observedTerm_ ||
+      (expectedTerm && currentTerm_ != *expectedTerm))
     return std::nullopt;
-  log_.push_back({currentTerm_, command});
-  const LogIndex index = lastLogIndexLocked();
-  matchIndex_[id_] = index;
+  const LogPosition first{lastLogIndexLocked() + 1, currentTerm_};
+  const auto oldSize = log_.size();
+  try {
+    for (auto &command : commands)
+      log_.push_back({currentTerm_, std::move(command)});
+    if (onAppended)
+      onAppended(first);
+  } catch (...) {
+    log_.resize(oldSize);
+    throw;
+  }
   advanceCommitIndexLocked();
   persistLocked(lock);
-  return LogPosition{index, currentTerm_};
+  return first;
 }
 
 bool RaftCore::waitForCommitted(std::chrono::milliseconds timeout) {
@@ -550,8 +567,7 @@ void RaftCore::runStorage() {
     if (!halted_ && !storageStopping_ && role_ == Role::Leader &&
         currentTerm_ >= observedTerm_ && commitIndex_ < durableLastIndex_) {
       advanceCommitIndexLocked();
-      if (commitIndex_ > durableCommitIndex_)
-        schedulePersistenceLocked();
+      persistencePending_ = commitIndex_ > durableCommitIndex_;
     }
     persistenceChanged_.notify_all();
   }
@@ -618,14 +634,13 @@ void RaftCore::halt() {
   persistenceChanged_.notify_all();
 }
 
-bool RaftCore::hasCommittedCurrentTermEntry(
-    std::optional<Term> expectedTerm) const {
+std::optional<LogIndex> RaftCore::committedReadIndex(Term term) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return !halted_ && role_ == Role::Leader &&
-         currentTerm_ >= observedTerm_ &&
-         currentTerm_ == durableTerm_ &&
-         (!expectedTerm || currentTerm_ == *expectedTerm) &&
-         termAt(durableCommitIndex_) == currentTerm_;
+  if (halted_ || role_ != Role::Leader || term < observedTerm_ ||
+      term != currentTerm_ || term != durableTerm_ ||
+      termAt(durableCommitIndex_) != term)
+    return std::nullopt;
+  return durableCommitIndex_;
 }
 
 void RaftCore::stepDownLocked(Term term, std::optional<NodeId> leader) {
@@ -645,7 +660,6 @@ void RaftCore::becomeLeaderLocked(StateLock &lock) {
   const LogIndex next = lastLogIndexLocked() + 1;
   nextIndex_.clear();
   matchIndex_.clear();
-  matchIndex_[id_] = lastLogIndexLocked();
   for (const NodeId peer : peers_) {
     nextIndex_[peer] = next;
     matchIndex_[peer] = 0;

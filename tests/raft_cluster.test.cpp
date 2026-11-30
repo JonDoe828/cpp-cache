@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -130,7 +131,7 @@ public:
       if (!changed_.wait_for(lock, 5s, [&] { return !stage_; }))
         throw std::runtime_error("timed out waiting to release Raft storage");
       if (failOnRelease_)
-        throw std::runtime_error("injected commit save failure");
+        throw std::runtime_error("injected save failure");
     }
     state_ = state;
   }
@@ -161,6 +162,72 @@ private:
   std::optional<Stage> stage_;
   bool paused_{false};
   bool failOnRelease_{false};
+};
+
+class GroupCommitStorage final : public cppcache::raft::IRaftStorage {
+public:
+  cppcache::raft::PersistedRaftState load() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_;
+  }
+
+  void save(const cppcache::raft::PersistedRaftState &state) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (pausePast_ && state.log.size() > *pausePast_) {
+      pendingSize_ = state.log.size();
+      changed_.notify_all();
+      if (!changed_.wait_for(lock, 5s, [&] {
+            return !pausePast_ || state.log.size() <= *pausePast_;
+          }))
+        throw std::runtime_error("timed out waiting to release group save");
+      pendingSize_ = 0;
+    }
+    state_ = state;
+  }
+
+  void pausePast(std::optional<std::size_t> logSize) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pausePast_ = logSize;
+    }
+    changed_.notify_all();
+  }
+
+  std::size_t waitForSavePast(std::size_t logSize) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!changed_.wait_for(lock, 1s, [&] { return pendingSize_ > logSize; }))
+      return 0;
+    return pendingSize_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::condition_variable changed_;
+  cppcache::raft::PersistedRaftState state_;
+  std::optional<std::size_t> pausePast_;
+  std::size_t pendingSize_{0};
+};
+
+class PausedApplyStore final : public cppcache::storage::IKvStore {
+public:
+  std::optional<std::string> get(const std::string &key) override {
+    return store_.get(key);
+  }
+  void put(const std::string &key, const std::string &value) override {
+    applying.release();
+    resume.acquire();
+    store_.put(key, value);
+  }
+  bool erase(const std::string &key) override { return store_.erase(key); }
+  std::size_t size() const override { return store_.size(); }
+  Entries snapshot() const override { return store_.snapshot(); }
+  void restore(const Entries &entries) override { store_.restore(entries); }
+
+  std::binary_semaphore applying{0};
+  std::binary_semaphore resume{0};
+
+private:
+  InMemoryKvStore store_;
 };
 
 class ObservedFollowerTransport final : public cppcache::raft::IRaftTransport {
@@ -921,15 +988,16 @@ TEST_CASE("Raft worker reports failures and can be restarted safely",
 TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
           "[raft][cluster][persistence][regression]") {
   auto stage = PausedStorage::Stage::Append;
-  bool failCommit = false;
+  bool failSave = false;
   bool delayVoteReply = false;
   SECTION("the new entry is being saved") {}
   SECTION("the updated commit index is being saved") {
     stage = PausedStorage::Stage::Commit;
   }
+  SECTION("persisting the new entry fails") { failSave = true; }
   SECTION("persisting the updated commit index fails") {
     stage = PausedStorage::Stage::Commit;
-    failCommit = true;
+    failSave = true;
   }
   SECTION("a delayed vote reply arrives while the entry is being saved") {
     delayVoteReply = true;
@@ -982,12 +1050,12 @@ TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
   CHECK(transport->commitIndex() == 1);
   CHECK(submission.wait_for(0ms) == std::future_status::timeout);
 
-  storage->release(failCommit);
+  storage->release(failSave);
   REQUIRE(submission.wait_for(2s) == std::future_status::ready);
-  if (failCommit) {
+  if (failSave) {
     CHECK(submission.get().status != ClientStatus::Committed);
     REQUIRE(waitUntil([&] { return leader.workerFailure().has_value(); }));
-    CHECK(*leader.workerFailure() == "injected commit save failure");
+    CHECK(*leader.workerFailure() == "injected save failure");
     CHECK(storage->load().commitIndex == 1);
     CHECK_FALSE(leader.localRead("key"));
     return;
@@ -1023,6 +1091,173 @@ TEST_CASE("Raft rechecks the election deadline at storage admission",
   REQUIRE(append.get().success);
   CHECK_FALSE(follower.tryStartElection([] { return false; }));
   CHECK(follower.currentTerm() == 1);
+}
+
+TEST_CASE("Raft follower acknowledges durable replication before applying",
+          "[raft][cluster][persistence][regression]") {
+  auto storage = std::make_shared<GroupCommitStorage>();
+  auto store = std::make_unique<PausedApplyStore>();
+  auto &paused = *store;
+  RaftNodeOptions options;
+  options.electionTimeout = 10s;
+  RaftNode follower(2, {1}, storage,
+                    std::make_unique<KvStateMachine>(std::move(store)),
+                    options);
+  follower.setTransport(std::make_shared<InProcessTransport>());
+  follower.start();
+
+  std::future<cppcache::raft::AppendEntriesResponse> append;
+  {
+    struct ReleaseApply {
+      PausedApplyStore &store;
+      ~ReleaseApply() { store.resume.release(); }
+    } release{paused};
+    append = std::async(std::launch::async, [&] {
+      return follower.handleAppendEntries({1, 1, 0, 0, {{1, put("value", 1)}}, 1});
+    });
+
+    REQUIRE(paused.applying.try_acquire_for(1s));
+    REQUIRE(append.wait_for(500ms) == std::future_status::ready);
+    CHECK(append.get().success);
+    CHECK(storage->load().commitIndex == 1);
+  }
+  CHECK(follower.localRead("key") == "value");
+}
+
+TEST_CASE("Raft acknowledges an applied write while a later batch saves",
+          "[raft][cluster][persistence][regression]") {
+  auto storage = std::make_shared<GroupCommitStorage>();
+  auto store = std::make_unique<PausedApplyStore>();
+  auto &paused = *store;
+  RaftNodeOptions options;
+  options.electionTimeout = 25ms;
+  options.tickInterval = 5ms;
+  options.snapshotThreshold = 0;
+  RaftNode leader(1, {}, storage,
+                  std::make_unique<KvStateMachine>(std::move(store)), options);
+  leader.setTransport(std::make_shared<InProcessTransport>());
+  leader.start();
+  REQUIRE(waitUntil([&] { return storage->load().commitIndex == 1; }));
+
+  std::future<cppcache::raft::SubmitResult> first;
+  std::future<cppcache::raft::SubmitResult> later;
+  struct ReleaseStorage {
+    GroupCommitStorage &storage;
+    ~ReleaseStorage() { storage.pausePast(std::nullopt); }
+  } releaseStorage{*storage};
+  storage->pausePast(2);
+  {
+    struct ReleaseApply {
+      PausedApplyStore &store;
+      ~ReleaseApply() { store.resume.release(); }
+    } releaseApply{paused};
+    first = std::async(std::launch::async,
+                       [&] { return leader.submit(put("value", 1), 3s); });
+    REQUIRE(paused.applying.try_acquire_for(1s));
+    CHECK(storage->load().commitIndex == 2);
+    later = std::async(std::launch::async, [&] {
+      return leader.submit({KvOperation::Erase, "key", "", "eraser", 1}, 3s);
+    });
+    REQUIRE(storage->waitForSavePast(2) == 3);
+    CHECK(first.wait_for(0ms) == std::future_status::timeout);
+  }
+
+  REQUIRE(first.wait_for(1s) == std::future_status::ready);
+  const auto applied = first.get();
+  REQUIRE(applied.status == ClientStatus::Committed);
+  REQUIRE(applied.result);
+  CHECK(applied.result->applied);
+  CHECK(applied.result->value == "value");
+  CHECK(later.wait_for(0ms) == std::future_status::timeout);
+  CHECK(leader.localRead("key") == "value");
+
+  storage->pausePast(std::nullopt);
+  REQUIRE(later.wait_for(1s) == std::future_status::ready);
+  CHECK(later.get().status == ClientStatus::Committed);
+  CHECK_FALSE(leader.localRead("key"));
+}
+
+TEST_CASE("Raft groups concurrent writes into one durable append",
+          "[raft][cluster][persistence][regression]") {
+  auto storage = std::make_shared<GroupCommitStorage>();
+  RaftNodeOptions options;
+  options.electionTimeout = 25ms;
+  options.tickInterval = 5ms;
+  options.snapshotThreshold = 0;
+  RaftNode leader(1, {}, storage,
+                  std::make_unique<KvStateMachine>(
+                      std::make_unique<InMemoryKvStore>()),
+                  options);
+  leader.setTransport(std::make_shared<InProcessTransport>());
+  leader.start();
+  REQUIRE(waitUntil([&] { return storage->load().commitIndex == 1; }));
+
+  std::future<cppcache::raft::SubmitResult> first;
+  std::future<cppcache::raft::ReadResult> read;
+  std::vector<std::future<cppcache::raft::SubmitResult>> responses;
+  struct ReleaseStorage {
+    GroupCommitStorage &storage;
+    ~ReleaseStorage() { storage.pausePast(std::nullopt); }
+  } release{*storage};
+
+  storage->pausePast(1);
+  first = std::async(std::launch::async, [&] {
+    return leader.submit({KvOperation::Put, "first", "seed", "seed", 1}, 3s);
+  });
+  REQUIRE(storage->waitForSavePast(1) == 2);
+
+  // Queue concurrent writes while the initial save is paused. Distinct
+  // clients let the test verify each result independently of admission order.
+  for (int i = 0; i < 4; ++i) {
+    responses.push_back(std::async(std::launch::async, [&, i] {
+      const auto id = std::to_string(i);
+      return leader.submit({KvOperation::Put, "key-" + id, "value-" + id,
+                            "client-" + id, 1},
+                           3s);
+    }));
+  }
+  for (auto &response : responses)
+    CHECK(response.wait_for(20ms) == std::future_status::timeout);
+
+  const auto expired =
+      leader.submit({KvOperation::Put, "expired", "value", "late", 1}, 20ms);
+  CHECK(expired.status == ClientStatus::Timeout);
+
+  // Advance only the initial write, then pause the next save to observe its
+  // log before the group has persisted.
+  storage->pausePast(2);
+  REQUIRE(storage->waitForSavePast(2) >= 4);
+  CHECK(storage->load().commitIndex == 2);
+  for (auto &response : responses)
+    CHECK(response.wait_for(0ms) == std::future_status::timeout);
+
+  storage->pausePast(std::nullopt);
+  REQUIRE(first.get().status == ClientStatus::Committed);
+  for (std::size_t i = 0; i < responses.size(); ++i) {
+    const auto response = responses[i].get();
+    const auto id = std::to_string(i);
+    CHECK(response.status == ClientStatus::Committed);
+    REQUIRE(response.result);
+    CHECK(response.result->applied);
+    CHECK(response.result->value == "value-" + id);
+    CHECK(leader.localRead("key-" + id) == "value-" + id);
+  }
+  CHECK(storage->load().commitIndex == 2 + responses.size());
+  CHECK_FALSE(leader.localRead("expired"));
+
+  const auto committed = storage->load().commitIndex;
+  storage->pausePast(committed);
+  first = std::async(std::launch::async, [&] {
+    return leader.submit({KvOperation::Put, "slow", "value", "slow", 1}, 3s);
+  });
+  REQUIRE(storage->waitForSavePast(committed) == committed + 1);
+  read = std::async(std::launch::async, [&] { return leader.read("first", 500ms); });
+  REQUIRE(read.wait_for(1s) == std::future_status::ready);
+  const auto result = read.get();
+  CHECK(result.status == ClientStatus::Committed);
+  CHECK(result.value == "seed");
+  storage->pausePast(std::nullopt);
+  CHECK(first.get().status == ClientStatus::Committed);
 }
 
 TEST_CASE("Raft validates snapshots before changing durable progress",

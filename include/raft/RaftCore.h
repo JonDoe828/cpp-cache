@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +58,12 @@ public:
                                      const InstallSnapshotResponse &response);
 
   std::optional<LogPosition> append(const storage::KvCommand &command);
+  // Moves the commands into a contiguous range. The callback runs under the
+  // Core lock, before persistence starts, and must not call back into Core.
+  std::optional<LogPosition>
+  appendBatch(std::span<storage::KvCommand> commands,
+              std::optional<Term> expectedTerm = std::nullopt,
+              const std::function<void(LogPosition)> &onAppended = {});
   bool usesAsyncStorage() const noexcept { return storageWorker_.joinable(); }
   void drainStorage();
   bool waitForCommitted(std::chrono::milliseconds timeout);
@@ -65,8 +72,7 @@ public:
 
   // Fail-stop: every later call throws until the node is restarted.
   void halt();
-  bool hasCommittedCurrentTermEntry(
-      std::optional<Term> expectedTerm = std::nullopt) const;
+  std::optional<LogIndex> committedReadIndex(Term term) const;
 
   void becomeFollower(Term term, std::optional<NodeId> leader = std::nullopt);
   Role role() const;

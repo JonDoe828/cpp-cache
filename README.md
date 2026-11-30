@@ -137,8 +137,19 @@ on every change.
 File-backed nodes use one ordered persistence worker per node. The Raft core
 releases its state lock while the worker writes the file, so an established
 leader can continue to send heartbeats from the durable prefix. The node
-applies commits and sends successful replies after the required state is durable.
+acknowledges replication after saving it and applies commits in the background.
+Reads wait for the applied state to reach the commit index confirmed for the
+read, so a later disk write need not delay access to already applied data.
 `MemoryRaftStorage` keeps inline saves for in-process tests and benchmarks.
+
+File-backed leaders also use group commit for concurrent client writes. A
+bounded append queue lets the coordinator collect a batch, with a gather
+window of at most 1 ms when only one request is waiting. One save persists
+the batch's log entries. The coordinator registers each request by log index
+and term before scheduling persistence. Application and result delivery can
+continue while a later batch is being saved. Each request waits for its own
+commit and apply result. Requests that expire in the queue are discarded before
+append.
 
 - **Current approach:** recovery is trivial because the file is always a
   complete, consistent image, and there is no torn-write handling to get wrong.
@@ -148,9 +159,8 @@ applies commits and sends successful replies after the required state is durable
   entries to segmented files with a per-record CRC. Appends become O(entry
   size), conflicts become a tail truncation, and compaction deletes old
   segments. Recovery must scan segments and discard a partially written tail.
-  Group commit, which fsyncs a batch of client writes at once, is the next step
-  after that.
-- **What it costs:** the leader saves both the new log entry and subsequent
+  The same group commit approach can amortize a WAL sync across a batch.
+- **What it costs:** the leader saves both the new log entries and subsequent
   changes to the commit index. Followers persist their own changes to the log
   and commit index. The published benchmark uses `MemoryRaftStorage`. An
   earlier local run with `FileRaftStorage` measured about 26 writes per second.
