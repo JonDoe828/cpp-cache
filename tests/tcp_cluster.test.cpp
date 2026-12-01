@@ -1,14 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "../src/raft/TcpProtocol.h"
-#include "../src/raft/TcpSocket.h"
+#include "TcpProtocol.h"
+#include "TcpSocket.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
-#include "raft/TcpEndpoint.h"
-#include "raft/TcpKvClient.h"
-#include "raft/TcpTransport.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
+#include "tcp/TcpEndpoint.h"
+#include "tcp/TcpKvClient.h"
+#include "tcp/TcpTransport.h"
 
 #include <arpa/inet.h>
 #include <poll.h>

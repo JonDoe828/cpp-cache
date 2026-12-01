@@ -1,9 +1,9 @@
 #include "raft/FileRaftStorage.h"
 #include "raft/RaftNode.h"
-#include "raft/TcpEndpoint.h"
-#include "raft/TcpTransport.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
+#include "tcp/TcpEndpoint.h"
+#include "tcp/TcpTransport.h"
 
 #include <atomic>
 #include <charconv>

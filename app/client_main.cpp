@@ -1,5 +1,5 @@
-#include "raft/TcpEndpoint.h"
-#include "raft/TcpKvClient.h"
+#include "tcp/TcpEndpoint.h"
+#include "tcp/TcpKvClient.h"
 
 #include <unistd.h>
 

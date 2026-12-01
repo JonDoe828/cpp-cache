@@ -91,6 +91,11 @@ flowchart LR
 - `TcpKvClient` discovers the current leader and exposes the client-side KV API.
 - `FileRaftStorage` atomically replaces and synchronizes durable Raft state.
 
+Raft consensus, persistence, and transport interfaces are grouped in
+`src/raft/` and `include/raft/`. The TCP adapter, client, and framing code
+live in `src/tcp/`, with public headers in `include/tcp/`. The original
+`raft/Tcp*.h` paths forward to the public TCP headers for existing consumers.
+
 Cache metadata is intentionally excluded from snapshots and Raft logs.
 
 ## Known Boundaries

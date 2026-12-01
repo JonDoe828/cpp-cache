@@ -1,6 +1,6 @@
 #pragma once
 
-#include "raft/TcpEndpoint.h"
+#include "tcp/TcpEndpoint.h"
 
 #include <chrono>
 #include <cstdint>

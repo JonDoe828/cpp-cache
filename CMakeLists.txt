@@ -66,10 +66,10 @@ add_library(raft_lib STATIC
   src/raft/MemoryRaftStorage.cpp
   src/raft/RaftCore.cpp
   src/raft/RaftNode.cpp
-  src/raft/TcpKvClient.cpp
-  src/raft/TcpProtocol.cpp
-  src/raft/TcpSocket.cpp
-  src/raft/TcpTransport.cpp
+  src/tcp/TcpKvClient.cpp
+  src/tcp/TcpProtocol.cpp
+  src/tcp/TcpSocket.cpp
+  src/tcp/TcpTransport.cpp
 )
 add_library(cppcache::raft ALIAS raft_lib)
 target_link_libraries(raft_lib PUBLIC cppcache::storage)
@@ -146,4 +146,5 @@ if(BUILD_TESTING)
   add_cpp_cache_test(raft tests/raft.test.cpp cppcache::raft)
   add_cpp_cache_test(raft_cluster tests/raft_cluster.test.cpp cppcache::raft)
   add_cpp_cache_test(tcp_cluster tests/tcp_cluster.test.cpp cppcache::raft)
+  target_include_directories(tcp_cluster PRIVATE src/tcp)
 endif()
