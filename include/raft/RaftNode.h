@@ -46,6 +46,9 @@ struct ReadResult {
 // vote and replication workers. Another worker applies durably committed logs.
 class RaftNode {
 public:
+  // Most client writes one group commit carries.
+  static constexpr std::size_t kMaxGroupCommitEntries = 16;
+
   RaftNode(NodeId id, std::vector<NodeId> peers,
            std::shared_ptr<IRaftStorage> raftStorage,
            std::unique_ptr<storage::KvStateMachine> stateMachine,

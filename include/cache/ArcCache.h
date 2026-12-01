@@ -42,7 +42,7 @@ public:
       const std::size_t delta =
           std::max<std::size_t>(1, b2_.size() / b1_.size());
       targetT1Size_ = std::min(capacity_, targetT1Size_ + delta);
-      replace(key);
+      replace(/*incomingFromB2=*/false);
       // replace() can add a ghost to B1 and rehash its map, which invalidates
       // b1It, so the key is looked up again.
       eraseFromList(b1_, b1Positions_, b1Positions_.find(key));
@@ -55,14 +55,14 @@ public:
       const std::size_t delta =
           std::max<std::size_t>(1, b1_.size() / b2_.size());
       targetT1Size_ = delta >= targetT1Size_ ? 0 : targetT1Size_ - delta;
-      replace(key);
+      replace(/*incomingFromB2=*/true);
       // Same as above: replace() can rehash the B2 map.
       eraseFromList(b2_, b2Positions_, b2Positions_.find(key));
       addResidentToFront(t2_, t2Positions_, key, value);
       return;
     }
 
-    makeRoomForNewKey(key);
+    makeRoomForNewKey();
     addResidentToFront(t1_, t1Positions_, key, value);
   }
 
@@ -72,21 +72,18 @@ public:
   bool get(const Key &key, Value &value) override {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto t1It = t1Positions_.find(key);
-    // The output is assigned last in both branches: `value` may be the same
-    // object as `key`.
-    if (t1It != t1Positions_.end()) {
-      promoteToT2(key, t1It);
-      value = values_.at(key);
-      return true;
-    }
-
-    auto t2It = t2Positions_.find(key);
-    if (t2It == t2Positions_.end())
+    const auto stored = values_.find(key);
+    if (stored == values_.end())
       return false;
 
-    moveToFront(t2_, t2It);
-    value = values_.at(key);
+    // T1 and T2 partition the resident entries.
+    if (const auto t1It = t1Positions_.find(key); t1It != t1Positions_.end())
+      promoteToT2(key, t1It);
+    else
+      moveToFront(t2_, t2Positions_.find(key));
+
+    // Assign last because `value` may alias `key`.
+    value = stored->second;
     return true;
   }
 
@@ -222,14 +219,12 @@ private:
     values_.erase(value);
   }
 
-  void replace(const Key &incomingKey) {
+  void replace(bool incomingFromB2) {
     // Invalidation can free a resident slot while ghosts still occupy the
     // directory. Fill that slot without evicting another resident.
     if (values_.size() < capacity_)
       return;
 
-    const bool incomingFromB2 =
-        b2Positions_.find(incomingKey) != b2Positions_.end();
     if (!t1_.empty() && (t1_.size() > targetT1Size_ ||
                          (incomingFromB2 && t1_.size() == targetT1Size_))) {
       evictToGhost(t1_, t1Positions_, b1_, b1Positions_);
@@ -240,11 +235,11 @@ private:
     }
   }
 
-  void makeRoomForNewKey(const Key &key) {
+  void makeRoomForNewKey() {
     if (t1_.size() + b1_.size() == capacity_) {
       if (t1_.size() < capacity_) {
         removeLeastRecent(b1_, b1Positions_);
-        replace(key);
+        replace(/*incomingFromB2=*/false);
       } else {
         const auto position = t1Positions_.find(t1_.back());
         const auto value = values_.find(t1_.back());
@@ -260,7 +255,7 @@ private:
       if (totalSize >= capacity_) {
         if (totalSize >= 2 * capacity_)
           removeLeastRecent(b2_, b2Positions_);
-        replace(key);
+        replace(/*incomingFromB2=*/false);
       }
     }
   }

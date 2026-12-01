@@ -11,9 +11,14 @@ namespace cppcache::raft::tcp {
 namespace {
 
 constexpr std::uint32_t kMaxEntries = 100'000;
+// Entry term, command operation, three string lengths, and request ID.
+constexpr std::size_t kMinimumEntryBytes = 2 * sizeof(std::uint64_t) +
+                                           sizeof(std::uint8_t) +
+                                           3 * sizeof(std::uint32_t);
 
 class Writer {
 public:
+  void reserve(std::size_t size) { bytes_.reserve(size); }
   void u8(std::uint8_t value) { bytes_.push_back(static_cast<char>(value)); }
   void boolean(bool value) { u8(value ? 1 : 0); }
   void u32(std::uint32_t value) {
@@ -21,8 +26,8 @@ public:
     bytes_.append(reinterpret_cast<const char *>(&network), sizeof(network));
   }
   void u64(std::uint64_t value) {
-    for (int shift = 56; shift >= 0; shift -= 8)
-      u8(static_cast<std::uint8_t>((value >> shift) & 0xff));
+    u32(static_cast<std::uint32_t>(value >> 32));
+    u32(static_cast<std::uint32_t>(value));
   }
   void string(std::string_view value) {
     if (value.size() > kMaxFrameSize)
@@ -61,10 +66,8 @@ public:
   }
 
   std::uint64_t u64() {
-    std::uint64_t value = 0;
-    for (int index = 0; index < 8; ++index)
-      value = (value << 8) | u8();
-    return value;
+    const auto high = u32();
+    return (static_cast<std::uint64_t>(high) << 32) | u32();
   }
 
   std::string string() {
@@ -80,12 +83,12 @@ public:
       throw std::runtime_error("trailing bytes in wire payload");
   }
 
-private:
   void require(std::size_t size) const {
     if (position_ > bytes_.size() || size > bytes_.size() - position_)
       throw std::runtime_error("truncated wire payload");
   }
 
+private:
   std::string_view bytes_;
   std::size_t position_{0};
 };
@@ -164,6 +167,7 @@ AppendEntriesRequest decodeAppendEntries(std::string_view bytes) {
   const auto count = reader.u32();
   if (count > kMaxEntries)
     throw std::runtime_error("too many entries in append request");
+  reader.require(count * kMinimumEntryBytes + sizeof(std::uint64_t));
   request.entries.reserve(count);
   for (std::uint32_t index = 0; index < count; ++index)
     request.entries.push_back({reader.u64(), readCommand(reader)});
@@ -223,6 +227,14 @@ InstallSnapshotResponse decodeInstallSnapshotResponse(std::string_view bytes) {
 
 std::string encode(const ClientWireRequest &request) {
   Writer writer;
+  constexpr std::size_t fixedBytes = 2 * sizeof(std::uint8_t) +
+                                     4 * sizeof(std::uint32_t) +
+                                     sizeof(std::uint64_t);
+  const auto payloadSize = fixedBytes + request.command.key.size() +
+                           request.command.value.size() +
+                           request.command.clientId.size();
+  if (payloadSize < kMaxFrameSize)
+    writer.reserve(payloadSize);
   writer.boolean(request.read);
   writeCommand(writer, request.command);
   writer.u32(request.timeoutMillis);

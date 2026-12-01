@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace cppcache::storage {
@@ -14,6 +15,8 @@ constexpr std::uint64_t kMaxFieldSize = 64 * 1024 * 1024;
 
 class Writer {
 public:
+  void reserve(std::size_t size) { bytes_.reserve(size); }
+
   template <typename T> void number(T value) {
     static_assert(std::is_integral_v<T>);
     using Unsigned = std::make_unsigned_t<T>;
@@ -93,16 +96,18 @@ KvCommand readCommand(Reader &reader) {
           reader.string(), reader.number<std::uint64_t>()};
 }
 
-template <typename Map> auto entriesSortedByKey(const Map &map) {
-  std::vector<const typename Map::value_type *> entries;
+template <typename Map, typename EntrySize>
+auto sortedEntriesAndSize(const Map &map, EntrySize entrySize) {
+  using Entry = typename Map::value_type;
+  std::vector<const Entry *> entries;
   entries.reserve(map.size());
-  for (const auto &entry : map)
+  std::size_t size = 0;
+  for (const auto &entry : map) {
     entries.push_back(&entry);
-  std::sort(entries.begin(), entries.end(),
-            [](const auto *left, const auto *right) {
-              return left->first < right->first;
-            });
-  return entries;
+    size += entrySize(entry);
+  }
+  std::ranges::sort(entries, {}, &Entry::first);
+  return std::pair{std::move(entries), size};
 }
 
 } // namespace
@@ -121,17 +126,27 @@ KvCommand decodeCommand(std::string_view bytes) {
 }
 
 std::string encodeSnapshot(const KvSnapshot &snapshot) {
+  constexpr auto numberBytes = sizeof(std::uint64_t);
+  const auto [entries, entryBytes] =
+      sortedEntriesAndSize(snapshot.entries, [](const auto &entry) {
+        return 2 * numberBytes + entry.first.size() + entry.second.size();
+      });
+  const auto [clients, clientBytes] =
+      sortedEntriesAndSize(snapshot.clients, [](const auto &entry) {
+        return 3 * numberBytes + entry.first.size();
+      });
   Writer writer;
+  writer.reserve(3 * numberBytes + entryBytes + clientBytes);
 
   writer.number(static_cast<std::uint64_t>(snapshot.entries.size()));
-  for (const auto *entry : entriesSortedByKey(snapshot.entries)) {
+  for (const auto *entry : entries) {
     const auto &[key, value] = *entry;
     writer.string(key);
     writer.string(value);
   }
 
   writer.number(static_cast<std::uint64_t>(snapshot.clients.size()));
-  for (const auto *entry : entriesSortedByKey(snapshot.clients)) {
+  for (const auto *entry : clients) {
     const auto &[client, record] = *entry;
     writer.string(client);
     writer.number(record.requestId);

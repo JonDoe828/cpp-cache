@@ -109,9 +109,11 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   connection pooling are outside the current scope.
 - Each listener has one receive thread using level-triggered `epoll` on Linux
   and `poll` on other POSIX systems. A worker pool dispatches complete frames and
-  hands KV requests to dedicated KV workers. Pending connections, buffered
-  frame bytes, and KV queue size are bounded. Queueing time counts against the
-  request's timeout.
+  hands KV requests to 16 dedicated KV workers. Each KV worker waits until its
+  write is applied, so 16 matches the group commit batch limit and lets a full
+  batch form. Pending connections, buffered frame bytes, KV queue size, and the
+  bytes of KV requests that are queued or being served are bounded. Queueing
+  time counts against the request's timeout.
 - Elections do not use PreVote. A node that was partitioned keeps starting
   elections and raising its term; when it reconnects, the higher term forces
   the current leader to step down and triggers an unnecessary election.
@@ -207,16 +209,55 @@ compared across hosts.
 | Earlier serial replication, one unreachable follower whose calls either failed immediately or hit the 300 ms RPC timeout (simulated) | about 50,000 vs. 2 writes/s, p50 600 ms |
 | Single-threaded reads, `CachedKvStore` vs. bare `InMemoryKvStore` | about 2 vs. 6 million/s with uniform keys; 10 vs. 15 million/s with 90% of reads on 512 hot keys |
 
-Two separate local checks measured the effect of sharing the TCP request
-deadline and reducing copies during snapshot encoding.
+Local checks measured request deadlines, serialization, frame sends, and
+allocations in the KV and Raft paths.
 
 | Scenario | Before | After |
 | --- | ---: | ---: |
 | Client read with a 200 ms budget and three nonresponding loopback endpoints | 954–962 ms | about 201 ms |
 | Snapshot encoding, 400,000 synthetic keys and 100 client records, median of five runs with GCC `-O3` | 376.6 ms | 217.1 ms |
+| `send` calls per frame with a 64-byte payload on a local socket pair | 3 | 2 |
+| One million in-memory PUTs from the same warmed-up client, median of seven runs with GCC `-O3` | 71.3 ms | 45.5 ms |
+| Result buffer allocations when handing off 16 committed Raft entries | 5 | 1 |
+| Saving a Raft state file with 100,000 retained log entries | 45.25 ms | 30.00 ms |
+| Loading the same Raft state file | 27.48 ms | 13.41 ms |
+| Processing 300 follower acknowledgements with 100,000 uncommitted entries, median of seven local runs | 350.88 ms | 0.008 ms |
+| Log entry array allocated before rejecting a truncated 100,000-entry append message | 12,000,000 bytes | 0 bytes |
+| Result buffer allocations when building a 1,000-entry replication batch | 11 | 1 |
+| Encoding 6,000 batches of 1,000 small log entries, median of seven runs | 166.0 ms | 76.4 ms |
+| Finding the conflict hint in a run of 100,000 entries from one Raft term, median per call | 206.52 µs | 0.030 µs |
+| One million LFU hits on one hot key, median of seven runs | 22.65 ms | 16.13 ms |
+| Encoding a TCP PUT request with an 8 MiB value, median of seven runs | 1.676 ms | 0.738 ms |
+| Encoding a snapshot with 400,000 entries and 32-byte values, median of seven runs | 151.8 ms | 155.9 ms |
+| Encoding a snapshot with 10,000 entries and 4 KiB values, median of seven runs | 49.7 ms | 20.1 ms |
+| `fcntl` calls when opening one outbound Linux TCP socket | 2 | 0 |
 
 Both reads and writes timed out in about 201 ms after the deadline change.
 The snapshot encoder produced identical bytes before and after the change.
+The PUT measurement times the KV state machine. A separate allocation check
+with the same 64-byte client ID counted two allocations per PUT before reusing
+the deduplication index node and zero afterward.
+The state-file timings are medians of 48 samples per build on the local WSL
+filesystem using GCC `-O3` and 32-byte values. The serialized bytes matched
+before and after. With 1,000 retained entries, save time was about 10 ms in
+both builds.
+The acknowledgement check isolates Raft Core with five voters. The leader and
+one follower match the end of the log, leaving the entries without a quorum.
+The replication microbenchmarks use GCC `-O3` and exclude network and disk
+time. The encoded batches matched byte for byte. Conflict runs of two to eight
+entries took about 13–14 ns more per call with binary search. The LFU check
+sets the aging threshold above the workload and records one million bucket
+allocations before reuse and zero afterward.
+Preallocating the encoded PUT request reduced allocations from two to one.
+The same codec-only check with a 4 KiB value measured 97.26 ns before and
+53.10 ns after. Encoded requests matched byte for byte.
+The snapshot benchmarks use GCC `-O3` and include deterministic key sorting.
+Counting bytes while collecting keys reduced allocations from 23 to 3 for the
+small-value snapshot and from 19 to 3 for the large-value snapshot. Encoded
+snapshots matched byte for byte.
+The ARC change removed about 499,000 hash calls per million accesses in the
+uniform 1,024-key workload with capacity 512 and an 80-byte suffix on each key.
+Hits and returned values matched.
 
 ## Bugs Found and Fixed
 

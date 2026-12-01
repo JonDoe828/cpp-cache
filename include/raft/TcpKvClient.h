@@ -4,8 +4,8 @@
 #include "raft/TcpEndpoint.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,11 +41,10 @@ private:
   SubmitResult write(storage::KvOperation operation, const std::string &key,
                      const std::string &value, const std::string &clientId,
                      std::uint64_t requestId);
-  std::vector<std::size_t> attemptOrder() const;
 
   std::vector<Endpoint> servers_;
   std::chrono::milliseconds timeout_;
-  std::optional<std::size_t> leaderIndex_;
+  std::size_t leaderIndex_{0};
 };
 
 } // namespace cppcache::raft

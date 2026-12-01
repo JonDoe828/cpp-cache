@@ -102,7 +102,7 @@ public:
       return;
 
     eraseEntry(nodeIt);
-    if (frequencyBuckets_.find(minFrequency_) == frequencyBuckets_.end())
+    if (!frequencyBuckets_.contains(minFrequency_))
       updateMinFrequency();
   }
 
@@ -150,17 +150,19 @@ private:
     const std::size_t oldFrequency = nodeIt->second.frequency;
     const std::size_t newFrequency = oldFrequency + 1;
     auto &oldBucket = frequencyBuckets_.find(oldFrequency)->second;
-    // Creating the destination bucket may throw; nothing has moved yet. It can
-    // rehash the map, which keeps references to the lists valid.
-    auto &newBucket = frequencyBuckets_[newFrequency];
-
-    // Moving the node keeps the entry's stored iterator valid.
-    newBucket.splice(newBucket.end(), oldBucket, nodeIt->second.position);
-    if (oldBucket.empty()) {
-      frequencyBuckets_.erase(oldFrequency);
-      if (minFrequency_ == oldFrequency)
-        minFrequency_ = newFrequency;
+    const bool emptiesOldBucket = oldBucket.size() == 1;
+    if (emptiesOldBucket && !frequencyBuckets_.contains(newFrequency)) {
+      auto bucket = frequencyBuckets_.extract(oldFrequency);
+      bucket.key() = newFrequency;
+      frequencyBuckets_.insert(std::move(bucket));
+    } else {
+      auto &newBucket = frequencyBuckets_[newFrequency];
+      newBucket.splice(newBucket.end(), oldBucket, nodeIt->second.position);
+      if (emptiesOldBucket)
+        frequencyBuckets_.erase(oldFrequency);
     }
+    if (emptiesOldBucket && minFrequency_ == oldFrequency)
+      minFrequency_ = newFrequency;
 
     nodeIt->second.frequency = newFrequency;
     ++totalFrequency_;
@@ -270,12 +272,12 @@ public:
   // non-positive `shardCount` selects the hardware concurrency.
   ShardedLfuCache(
       std::size_t capacity, int shardCount,
-      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
-      : shardCount_(internal::resolveShardCount(capacity, shardCount)) {
-    const std::size_t baseSize = capacity / shardCount_;
-    const std::size_t remainder = capacity % shardCount_;
+      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum) {
+    const auto count = internal::resolveShardCount(capacity, shardCount);
+    const std::size_t baseSize = capacity / count;
+    const std::size_t remainder = capacity % count;
 
-    for (std::size_t i = 0; i < shardCount_; ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
       const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
       shards_.emplace_back(
           std::make_unique<LfuCache<Key, Value>>(shardSize, maxAverageNum));
@@ -304,10 +306,9 @@ public:
 
 private:
   LfuCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[internal::shardIndex(key, shardCount_)];
+    return *shards_[internal::shardIndex(key, shards_.size())];
   }
 
-  std::size_t shardCount_;
   std::vector<std::unique_ptr<LfuCache<Key, Value>>> shards_;
 };
 

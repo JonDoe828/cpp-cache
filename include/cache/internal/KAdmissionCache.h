@@ -52,11 +52,8 @@ public:
     return false;
   }
 
-  Value get(const Key &key) override {
-    Value value{};
-    (void)get(key, value);
-    return value;
-  }
+  // The policy's one-argument get calls the virtual overload above.
+  using Policy::get;
 
   void put(const Key &key, const Value &value) override {
     if (!this->hasCapacity())

@@ -68,7 +68,8 @@ public:
   void drainStorage();
   bool waitForCommitted(std::chrono::milliseconds timeout);
   std::vector<CommittedEntry> takeCommitted();
-  void compact(LogIndex lastIncludedIndex, const std::string &snapshot);
+  // The caller supplies a snapshot of the state applied through this index.
+  void compact(LogIndex lastIncludedIndex, std::string snapshot);
 
   // Fail-stop: every later call throws until the node is restarted.
   void halt();
@@ -77,6 +78,7 @@ public:
   void becomeFollower(Term term, std::optional<NodeId> leader = std::nullopt);
   Role role() const;
   Term currentTerm() const;
+  std::optional<Term> leaderTerm() const;
   std::optional<NodeId> leaderId() const;
   // Static membership, normalized during construction.
   const std::vector<NodeId> &peers() const noexcept { return peers_; }
@@ -133,12 +135,18 @@ private:
   Term snapshotTerm_{0};
   std::string snapshot_;
   LogIndex commitIndex_{0};
-  LogIndex lastApplied_{0};
+  // Highest index handed off for application or covered by a snapshot.
+  LogIndex deliveredIndex_{0};
   bool halted_{false};
 
   std::unordered_set<NodeId> votes_;
-  std::unordered_map<NodeId, LogIndex> nextIndex_;
-  std::unordered_map<NodeId, LogIndex> matchIndex_;
+  struct PeerProgress {
+    LogIndex nextIndex{0};
+    LogIndex matchIndex{0};
+  };
+  std::unordered_map<NodeId, PeerProgress> peerProgress_;
+  // Reused under mutex_ when selecting the majority's match index.
+  std::vector<LogIndex> quorumMatches_;
 };
 
 } // namespace cppcache::raft

@@ -4,6 +4,7 @@
 #include "../src/raft/TcpSocket.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
+#include "raft/TcpEndpoint.h"
 #include "raft/TcpKvClient.h"
 #include "raft/TcpTransport.h"
 #include "storage/CachedKvStore.h"
@@ -20,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -194,6 +196,19 @@ public:
 
 } // namespace
 
+TEST_CASE("TCP endpoint ports require a complete decimal number",
+          "[tcp][boundary]") {
+  using cppcache::raft::parseEndpoint;
+
+  CHECK(parseEndpoint("localhost:1").port == 1);
+  CHECK(parseEndpoint("localhost:65535").port == 65535);
+  for (const char *endpoint : {"localhost:0", "localhost:65536", "localhost:-1",
+                               "localhost:7000extra"}) {
+    CAPTURE(endpoint);
+    REQUIRE_THROWS_AS(parseEndpoint(endpoint), std::invalid_argument);
+  }
+}
+
 TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
           "[raft][tcp][integration]") {
   const Endpoint endpoint{"127.0.0.1", availablePort()};
@@ -285,10 +300,17 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
       return client.put(key, "value", key, 1).status;
     });
   };
-  auto first = beginWrite("first");
-  REQUIRE(waitUntil([&] { return storage->load().log.size() >= 2; }));
-  auto second = beginWrite("second");
-  REQUIRE(waitUntil([&] { return storage->load().log.size() >= 3; }));
+  // Replication stalls on "first", so every write waits for its commit. Each
+  // one reaches the log before any of them commits: all KV workers are busy
+  // with writes in flight at the same time.
+  std::vector<std::future<ClientStatus>> writes;
+  for (std::size_t worker = 0; worker < TcpTransport::kClientWorkerCount;
+       ++worker) {
+    writes.push_back(
+        beginWrite(worker == 0 ? "first" : "write-" + std::to_string(worker)));
+    REQUIRE(waitUntil(
+        [&] { return storage->load().log.size() >= worker + 2; }));
+  }
 
   sockaddr_in address{};
   address.sin_family = AF_INET;
@@ -300,8 +322,8 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
       200});
   std::vector<std::unique_ptr<LoopbackSocket>> waiting;
   std::vector<pollfd> pending;
-  // Both client workers are occupied. The seventeenth waiting request must
-  // be refused while the buffered writes wait for their deadlines.
+  // Every KV worker is occupied. The seventeenth waiting request must be
+  // refused while the buffered writes wait for their deadlines.
   for (int request = 0; request < 17; ++request) {
     auto socket = std::make_unique<LoopbackSocket>();
     REQUIRE(::connect(socket->get(), reinterpret_cast<sockaddr *>(&address),
@@ -315,8 +337,8 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
   std::this_thread::sleep_for(250ms);
   replication->release();
 
-  CHECK(first.get() == ClientStatus::Committed);
-  CHECK(second.get() == ClientStatus::Committed);
+  for (auto &write : writes)
+    CHECK(write.get() == ClientStatus::Committed);
   const auto deadline = tcp::Deadline::clock::now() + 2s;
   for (const auto &socket : waiting)
     CHECK_FALSE(tcp::receiveFrame(socket->get(), deadline));
@@ -430,8 +452,10 @@ TEST_CASE("TCP Raft cluster serves replicated KV operations",
 
   REQUIRE(client.put("key", "a", "tcp-client", 1).status ==
           ClientStatus::Committed);
-  REQUIRE(client.append("key", "b", "tcp-client", 2).status ==
-          ClientStatus::Committed);
+  const auto appended = client.append("key", "b", "tcp-client", 2);
+  REQUIRE(appended.status == ClientStatus::Committed);
+  REQUIRE(appended.result);
+  CHECK(appended.result->value == "ab");
   const auto value = client.get("key");
   REQUIRE(value.status == ClientStatus::Committed);
   REQUIRE(value.value == "ab");

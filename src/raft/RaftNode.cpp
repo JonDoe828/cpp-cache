@@ -12,7 +12,6 @@ namespace {
 // Maximum AppendEntries/InstallSnapshot round trips to one peer per
 // replicatePeer call; the next heartbeat continues from there.
 constexpr int kMaxReplicationAttemptsPerPeer = 32;
-constexpr std::size_t kMaxQueuedAppends = 16;
 constexpr std::size_t kMaxQueuedAppendBytes = 64 * 1024 * 1024;
 constexpr auto kGroupCommitWindow = std::chrono::milliseconds(1);
 
@@ -211,11 +210,11 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
   auto deadline = std::chrono::steady_clock::now() + timeout;
   std::optional<LogPosition> position;
   if (grouped) {
-    const Term term = core_.currentTerm();
-    if (core_.role() != Role::Leader)
+    const auto term = core_.leaderTerm();
+    if (!term)
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
-    position = enqueueAppend(command, term, deadline);
-    if (!position && core_.role() == Role::Leader && core_.currentTerm() == term)
+    position = enqueueAppend(command, *term, deadline);
+    if (!position && core_.leaderTerm() == term)
       return {ClientStatus::Timeout, id_, std::nullopt};
   } else {
     std::lock_guard<std::mutex> applyLock(applyMutex_);
@@ -247,8 +246,7 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
   }
 
   while (true) {
-    const bool sameLeader =
-        core_.role() == Role::Leader && core_.currentTerm() == position->term;
+    const bool sameLeader = core_.leaderTerm() == position->term;
     std::unique_lock<std::mutex> resultLock(resultMutex_);
     auto &result = pendingResults_.at(key);
     if (result)
@@ -283,7 +281,7 @@ std::optional<LogPosition> RaftNode::enqueueAppend(
   std::unique_lock<std::mutex> lock(appendMutex_);
   // Allow a large command on its own, as with replication batches.
   if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||
-      appendQueue_.size() >= kMaxQueuedAppends ||
+      appendQueue_.size() >= kMaxGroupCommitEntries ||
       (!appendQueue_.empty() &&
        (queuedAppendBytes_ >= kMaxQueuedAppendBytes ||
         bytes > kMaxQueuedAppendBytes - queuedAppendBytes_)))
@@ -297,14 +295,8 @@ std::optional<LogPosition> RaftNode::enqueueAppend(
   appendCompleted_.wait_until(lock, deadline, [&] {
     return request->ready || !running_.load();
   });
-  if (!request->ready) {
-    const auto queued =
-        std::find(appendQueue_.begin(), appendQueue_.end(), request);
-    if (queued != appendQueue_.end()) {
-      appendQueue_.erase(queued);
-      queuedAppendBytes_ -= bytes;
-    }
-  }
+  if (!request->ready && std::erase(appendQueue_, request) != 0)
+    queuedAppendBytes_ -= bytes;
   return request->position;
 }
 
@@ -312,7 +304,7 @@ void RaftNode::runWriteGroups() {
   std::vector<std::shared_ptr<PendingAppend>> batch;
   try {
     std::vector<storage::KvCommand> commands;
-    commands.reserve(kMaxQueuedAppends);
+    commands.reserve(kMaxGroupCommitEntries);
     while (true) {
       batch.clear();
       commands.clear();
@@ -412,10 +404,11 @@ void RaftNode::publishAppends(
 
 ReadResult RaftNode::read(const std::string &key,
                           std::chrono::milliseconds timeout) {
-  if (!running_.load() || core_.role() != Role::Leader)
+  const auto activeTerm = running_.load() ? core_.leaderTerm() : std::nullopt;
+  if (!activeTerm)
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
-  const Term term = core_.currentTerm();
+  const Term term = *activeTerm;
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   const bool asyncStorage = core_.usesAsyncStorage();
   // A peer must start its confirming RPC after this read requests a round.
@@ -423,7 +416,7 @@ ReadResult RaftNode::read(const std::string &key,
   std::unique_lock<std::mutex> lock(replicationMutex_);
   std::optional<LogIndex> readIndex;
   while (true) {
-    if (core_.role() != Role::Leader || core_.currentTerm() != term)
+    if (core_.leaderTerm() != term)
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
     if (!readIndex) {
@@ -677,11 +670,11 @@ void RaftNode::applyCommitted() {
     if (options_.snapshotThreshold > 0 &&
         appliedIndex_ - lastSnapshotAttemptIndex_ >=
             options_.snapshotThreshold) {
-      const auto snapshot = storage::encodeSnapshot(stateMachine_->snapshot());
+      auto snapshot = storage::encodeSnapshot(stateMachine_->snapshot());
       // Keep the durable log available when the current state cannot fit.
       // Wait for another interval before attempting compaction again.
       if (snapshot.size() <= kMaxSnapshotBytes)
-        core_.compact(appliedIndex_, snapshot);
+        core_.compact(appliedIndex_, std::move(snapshot));
       lastSnapshotAttemptIndex_ = appliedIndex_;
     }
   } catch (...) {

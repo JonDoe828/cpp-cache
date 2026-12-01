@@ -5,6 +5,8 @@
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
 
+#include <atomic>
+#include <charconv>
 #include <csignal>
 #include <cstddef>
 #include <iostream>
@@ -13,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -57,9 +60,19 @@ std::string_view cachePolicyName(CachePolicy policy) {
   return "unknown";
 }
 
-volatile std::sig_atomic_t stopRequested = 0;
+std::atomic_flag stopRequested{};
 
-void requestStop(int) { stopRequested = 1; }
+void requestStop(int) { stopRequested.test_and_set(std::memory_order_relaxed); }
+
+template <typename Number>
+Number parseNumber(std::string_view value, std::string_view option) {
+  Number number{};
+  const auto end = value.data() + value.size();
+  const auto result = std::from_chars(value.data(), end, number);
+  if (result.ec != std::errc{} || result.ptr != end)
+    throw std::invalid_argument("invalid number for " + std::string(option));
+  return number;
+}
 
 struct Configuration {
   NodeId id{0};
@@ -80,7 +93,7 @@ Configuration parseArguments(int argc, char **argv) {
       throw std::invalid_argument("missing value for " + option);
     const std::string value = argv[++index];
     if (option == "--id") {
-      configuration.id = static_cast<cppcache::raft::NodeId>(std::stoul(value));
+      configuration.id = parseNumber<NodeId>(value, option);
     } else if (option == "--listen") {
       configuration.listen = cppcache::raft::parseEndpoint(value);
     } else if (option == "--peer-listen") {
@@ -89,18 +102,18 @@ Configuration parseArguments(int argc, char **argv) {
       const auto separator = value.find('=');
       if (separator == std::string::npos)
         throw std::invalid_argument("peer must have id=host:port form");
-      const auto id = static_cast<cppcache::raft::NodeId>(
-          std::stoul(value.substr(0, separator)));
+      const auto id = parseNumber<NodeId>(
+          std::string_view(value).substr(0, separator), option);
       configuration.peers[id] =
           cppcache::raft::parseEndpoint(value.substr(separator + 1));
     } else if (option == "--data") {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
-      configuration.cacheCapacity = std::stoull(value);
+      configuration.cacheCapacity = parseNumber<std::size_t>(value, option);
     } else if (option == "--cache-policy") {
       configuration.cachePolicy = parseCachePolicy(value);
     } else if (option == "--snapshot-threshold") {
-      configuration.snapshotThreshold = std::stoull(value);
+      configuration.snapshotThreshold = parseNumber<std::size_t>(value, option);
     } else {
       throw std::invalid_argument("unknown option: " + option);
     }
@@ -182,7 +195,8 @@ int main(int argc, char **argv) {
     if (automatic)
       std::cout << "active cache policy " << cachePolicyName(activePolicy)
                 << std::endl;
-    while (!stopRequested && !node.workerFailure()) {
+    while (!stopRequested.test(std::memory_order_relaxed) &&
+           !node.workerFailure()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (automatic) {
         const auto selectedPolicy = cacheStatus->activePolicy();

@@ -55,11 +55,21 @@ ApplyResult KvStateMachine::apply(const KvCommand &command) {
     clients_.erase(leastRecent->second);
     clientsBySequence_.erase(leastRecent);
   }
-  if (requestIt != clients_.end())
-    clientsBySequence_.erase(requestIt->second.applySequence);
   const std::uint64_t sequence = ++lastApplySequence_;
-  clients_[command.clientId] = {command.requestId, sequence};
-  clientsBySequence_[sequence] = command.clientId;
+  const ClientRequestRecord record{command.requestId, sequence};
+  if (requestIt != clients_.end()) {
+    auto previous = clientsBySequence_.extract(requestIt->second.applySequence);
+    requestIt->second = record;
+    if (previous) {
+      previous.key() = sequence;
+      clientsBySequence_.insert(clientsBySequence_.end(), std::move(previous));
+      return {true, std::move(result)};
+    }
+  } else {
+    clients_.emplace(command.clientId, record);
+  }
+  clientsBySequence_.emplace_hint(clientsBySequence_.end(), sequence,
+                                  command.clientId);
   return {true, std::move(result)};
 }
 

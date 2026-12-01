@@ -68,16 +68,16 @@ SubmitResult TcpKvClient::write(storage::KvOperation operation,
 
 tcp::ClientWireResponse TcpKvClient::sendRequest(tcp::ClientWireRequest request,
                                                  tcp::Deadline deadline) {
-  const auto order = attemptOrder();
+  const auto preferred = leaderIndex_ < servers_.size() ? leaderIndex_ : 0;
   for (;;) {
-    for (std::size_t attempt = 0; attempt < order.size(); ++attempt) {
+    for (std::size_t attempt = 0; attempt < servers_.size(); ++attempt) {
       const auto now = tcp::Deadline::clock::now();
       if (now >= deadline)
         return {};
 
       // Reserve time for later servers if this one stops responding.
       const auto serversLeft =
-          static_cast<tcp::Deadline::duration::rep>(order.size() - attempt);
+          static_cast<tcp::Deadline::duration::rep>(servers_.size() - attempt);
       const auto attemptBudget = (deadline - now) / serversLeft;
       if (attemptBudget <= tcp::Deadline::duration::zero())
         continue;
@@ -85,7 +85,10 @@ tcp::ClientWireResponse TcpKvClient::sendRequest(tcp::ClientWireRequest request,
       request.timeoutMillis = static_cast<std::uint32_t>(
           std::chrono::ceil<std::chrono::milliseconds>(attemptBudget).count());
 
-      const auto index = order[attempt];
+      // Try the preferred server, then keep the configured order for the rest.
+      auto index = preferred;
+      if (attempt != 0)
+        index = attempt <= preferred ? attempt - 1 : attempt;
       auto payload = tcp::callEndpoint(
           servers_[index], attemptDeadline, tcp::kClientRequest,
           tcp::encode(request), tcp::kClientResponse);
@@ -103,18 +106,6 @@ tcp::ClientWireResponse TcpKvClient::sendRequest(tcp::ClientWireRequest request,
     std::this_thread::sleep_for(kRetryInterval);
   }
   return {};
-}
-
-std::vector<std::size_t> TcpKvClient::attemptOrder() const {
-  std::vector<std::size_t> order;
-  order.reserve(servers_.size());
-  if (leaderIndex_ && *leaderIndex_ < servers_.size())
-    order.push_back(*leaderIndex_);
-  for (std::size_t index = 0; index < servers_.size(); ++index) {
-    if (!leaderIndex_ || index != *leaderIndex_)
-      order.push_back(index);
-  }
-  return order;
 }
 
 } // namespace cppcache::raft

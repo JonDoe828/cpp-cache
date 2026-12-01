@@ -14,7 +14,7 @@ std::optional<std::string> InMemoryKvStore::get(const std::string &key) {
 
 void InMemoryKvStore::put(const std::string &key, const std::string &value) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  entries_[key] = value;
+  entries_.insert_or_assign(key, value);
 }
 
 bool InMemoryKvStore::erase(const std::string &key) {

@@ -5,6 +5,23 @@
 #include <algorithm>
 
 namespace cppcache::raft {
+namespace {
+
+template <typename Request, typename Response>
+std::optional<Response>
+forwardRpc(RaftNode *node, const Request &request,
+           Response (RaftNode::*handler)(const Request &)) {
+  if (!node)
+    return std::nullopt;
+  try {
+    return (node->*handler)(request);
+  } catch (...) {
+    // A failing peer looks unreachable, as over the TCP transport.
+    return std::nullopt;
+  }
+}
+
+} // namespace
 
 void InProcessTransport::registerNode(NodeId id, RaftNode *node) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -36,52 +53,30 @@ void InProcessTransport::isolate(NodeId id) {
 
 void InProcessTransport::heal(NodeId id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = disconnected_.begin(); it != disconnected_.end();) {
-    if (it->first == id || it->second == id)
-      it = disconnected_.erase(it);
-    else
-      ++it;
-  }
+  std::erase_if(disconnected_, [id](const Link &link) {
+    return link.first == id || link.second == id;
+  });
 }
 
 std::optional<RequestVoteResponse>
 InProcessTransport::requestVote(NodeId target,
                                 const RequestVoteRequest &request) {
-  RaftNode *node = resolve(request.candidateId, target);
-  if (!node)
-    return std::nullopt;
-  // A failing peer looks unreachable, as over the TCP transport.
-  try {
-    return node->handleRequestVote(request);
-  } catch (...) {
-    return std::nullopt;
-  }
+  return forwardRpc(resolve(request.candidateId, target), request,
+                    &RaftNode::handleRequestVote);
 }
 
 std::optional<AppendEntriesResponse>
 InProcessTransport::appendEntries(NodeId target,
                                   const AppendEntriesRequest &request) {
-  RaftNode *node = resolve(request.leaderId, target);
-  if (!node)
-    return std::nullopt;
-  try {
-    return node->handleAppendEntries(request);
-  } catch (...) {
-    return std::nullopt;
-  }
+  return forwardRpc(resolve(request.leaderId, target), request,
+                    &RaftNode::handleAppendEntries);
 }
 
 std::optional<InstallSnapshotResponse>
 InProcessTransport::installSnapshot(NodeId target,
                                     const InstallSnapshotRequest &request) {
-  RaftNode *node = resolve(request.leaderId, target);
-  if (!node)
-    return std::nullopt;
-  try {
-    return node->handleInstallSnapshot(request);
-  } catch (...) {
-    return std::nullopt;
-  }
+  return forwardRpc(resolve(request.leaderId, target), request,
+                    &RaftNode::handleInstallSnapshot);
 }
 
 InProcessTransport::Link InProcessTransport::link(NodeId first, NodeId second) {
@@ -90,7 +85,7 @@ InProcessTransport::Link InProcessTransport::link(NodeId first, NodeId second) {
 
 RaftNode *InProcessTransport::resolve(NodeId source, NodeId target) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (disconnected_.find(link(source, target)) != disconnected_.end())
+  if (disconnected_.contains(link(source, target)))
     return nullptr;
   auto it = nodes_.find(target);
   return it == nodes_.end() ? nullptr : it->second;

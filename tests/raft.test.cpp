@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -116,6 +117,38 @@ TEST_CASE("Raft commits an entry only after majority replication",
   REQUIRE(followerCommitted.size() == 2);
   REQUIRE(leaderCommitted.back().command.value == "value");
   REQUIRE(followerCommitted.back().command.value == "value");
+}
+
+TEST_CASE("Raft advances commit to the current-term majority match",
+          "[raft][replication]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  PersistedRaftState previous;
+  previous.currentTerm = 1;
+  previous.log.push_back({1, command("previous term")});
+  storage->save(previous);
+
+  RaftCore leader(1, {2, 3, 4}, storage);
+  const auto election = leader.startElection();
+  REQUIRE_FALSE(leader.recordVote(2, {election.term, true}));
+  REQUIRE(leader.recordVote(3, {election.term, true}));
+  REQUIRE(leader.append(command("first", 2)));
+  REQUIRE(leader.append(command("second", 3)));
+  REQUIRE(leader.lastLogIndex() == 4);
+
+  const auto acknowledge = [&](std::uint32_t peer, std::uint64_t index) {
+    const auto term = index == 1 ? previous.currentTerm : election.term;
+    return leader.recordAppendEntriesResponse(
+        peer, {election.term, 1, index, term, {}, 0},
+        {election.term, true, index, index + 1});
+  };
+  REQUIRE_FALSE(acknowledge(2, 4));
+  REQUIRE_FALSE(acknowledge(9, 4)); // Outside the configured voters.
+  REQUIRE_FALSE(acknowledge(3, 1)); // A majority matches only the old term.
+  REQUIRE(leader.commitIndex() == 0);
+  REQUIRE(acknowledge(3, 3));
+  REQUIRE(leader.commitIndex() == 3);
+  REQUIRE(acknowledge(4, 4));
+  REQUIRE(leader.commitIndex() == 4);
 }
 
 TEST_CASE("Raft ignores replication hints from a previous leadership term",
@@ -279,6 +312,37 @@ TEST_CASE("Raft repairs a conflicting follower suffix", "[raft][replication]") {
   REQUIRE(follower.currentTerm() == 2);
 }
 
+TEST_CASE("Raft rejects an append batch whose next index would overflow",
+          "[raft][replication][boundary]") {
+  using cppcache::raft::LogIndex;
+  constexpr auto maxIndex = std::numeric_limits<LogIndex>::max();
+  for (const auto snapshotIndex : {maxIndex - 1, maxIndex}) {
+    auto storage = std::make_shared<MemoryRaftStorage>();
+    PersistedRaftState saved;
+    saved.currentTerm = 1;
+    saved.snapshotIndex = snapshotIndex;
+    saved.snapshotTerm = 1;
+    saved.commitIndex = snapshotIndex;
+    storage->save(saved);
+    RaftCore follower(2, {1}, storage);
+
+    if (snapshotIndex == maxIndex - 1) {
+      const auto heartbeat = follower.handleAppendEntries(
+          {1, 1, snapshotIndex, 1, {}, snapshotIndex});
+      REQUIRE(heartbeat.success);
+      CHECK(heartbeat.nextIndexHint == maxIndex);
+    }
+
+    const AppendEntriesRequest overflow{
+        2, 1, snapshotIndex, 1, {{2, command("overflow")}}, snapshotIndex};
+    REQUIRE_THROWS_AS(follower.handleAppendEntries(overflow),
+                      std::invalid_argument);
+    CHECK(follower.currentTerm() == 1);
+    CHECK(follower.lastLogIndex() == snapshotIndex);
+    CHECK(storage->load().log.empty());
+  }
+}
+
 TEST_CASE("Raft conflict hint stops after the snapshot boundary",
           "[raft][snapshot][replication]") {
   RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
@@ -405,6 +469,16 @@ TEST_CASE("file Raft storage rejects state it cannot load back",
   oversized.snapshot.assign(64u * 1024 * 1024 + 1, 'x');
   REQUIRE_THROWS_AS(storage.save(oversized), std::runtime_error);
   REQUIRE(storage.load().currentTerm == 7);
+
+  for (const int operation : {4, 256}) {
+    PersistedRaftState invalid;
+    invalid.currentTerm = 8;
+    auto entry = command("invalid operation");
+    entry.operation = static_cast<KvOperation>(operation);
+    invalid.log.push_back({8, entry});
+    REQUIRE_THROWS_AS(storage.save(invalid), std::runtime_error);
+    REQUIRE(storage.load().currentTerm == 7);
+  }
 
   std::filesystem::remove(path);
 }

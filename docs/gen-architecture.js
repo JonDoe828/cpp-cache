@@ -160,8 +160,8 @@ p1.v("p1-note", L(
 
 // ---------------- Page 2: module layers inside one node ----------------
 const p2 = new Page("layers", L("2 模块分层", "2 Module layers"));
-p2.v("p2-frame", L("<b>cpp_cache_node 模块分层</b>（单个节点进程，上层调用下层）",
-  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 1040);
+p2.v("p2-frame", L("<b>cpp_cache_node 模块分层</b>（单个节点进程，收到的请求自上而下处理；发出 RPC 时共识层经 IRaftTransport 调网络层）",
+  "<b>cpp_cache_node module layers</b> (one node process; inbound requests flow top-down, outbound RPCs go from consensus to network through IRaftTransport)"), S.frame, 20, 20, 1500, 1040);
 p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 960);
 p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 960);
 const sideY = [130, 350, 570, 790];
@@ -201,7 +201,7 @@ const receivePath = (id, y, listener, workers) => {
 };
 receivePath("p2-rx-kv", 235,
   [L("客户端端口", "Client port"), L("--listen · KV 请求", "--listen · KV requests")],
-  [L("KV 工作线程", "KV workers"), L("执行客户端读写", "Handles client reads and writes")]);
+  [L("16 个 KV 工作线程", "16 KV workers"), L("等于合批上限，执行客户端读写", "One per group-commit slot, serve client requests")]);
 receivePath("p2-rx-peer", 303,
   [L("Raft 节点端口", "Raft peer port"), L("--peer-listen · 节点间 RPC", "--peer-listen · Peer RPCs")],
   [L("Raft RPC 工作线程", "Raft RPC workers"), L("投票、心跳、日志复制、快照", "Votes, heartbeats, replication, snapshots")]);
@@ -214,7 +214,7 @@ row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 2
   ["KvStateMachine", L("确定性应用<br>按 clientId 和 requestId 去重", "Deterministic apply<br>Dedup by clientId and requestId")],
   ["KvCodec", L("命令与快照编码", "Command and snapshot encoding")]], 210);
 row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 540, 480, [
-  ["FileRaftStorage", L("后台有序保存全量状态<br>临时文件 + fsync + rename", "Ordered background saves of full state<br>Temp file + fsync + rename")],
+  ["FileRaftStorage", L("由 RaftCore 的写盘线程按序调用<br>临时文件 + fsync + rename", "Called in order by RaftCore's writer thread<br>Temp file + fsync + rename")],
   ["MemoryRaftStorage", L("同步保存到内存<br>用于测试和基准", "Inline saves in memory<br>Used for tests and benchmarks")]], 210);
 row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_lib · IKvStore"), 280, 690, 980, [
   ["CachedKvStore", L("IKvStore 装饰器：读先查缓存，未命中回源；写、删、恢复前先失效",

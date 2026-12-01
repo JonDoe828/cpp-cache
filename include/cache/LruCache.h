@@ -147,11 +147,11 @@ class ShardedLruCache : public ICachePolicy<Key, Value> {
 public:
   // Capacity is divided as evenly as possible across the shards. A
   // non-positive `shardCount` selects the hardware concurrency.
-  ShardedLruCache(std::size_t capacity, int shardCount)
-      : shardCount_(internal::resolveShardCount(capacity, shardCount)) {
-    const std::size_t baseSize = capacity / shardCount_;
-    const std::size_t remainder = capacity % shardCount_;
-    for (std::size_t i = 0; i < shardCount_; ++i) {
+  ShardedLruCache(std::size_t capacity, int shardCount) {
+    const auto count = internal::resolveShardCount(capacity, shardCount);
+    const std::size_t baseSize = capacity / count;
+    const std::size_t remainder = capacity % count;
+    for (std::size_t i = 0; i < count; ++i) {
       const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
       shards_.emplace_back(std::make_unique<LruCache<Key, Value>>(shardSize));
     }
@@ -173,10 +173,9 @@ public:
 
 private:
   LruCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[internal::shardIndex(key, shardCount_)];
+    return *shards_[internal::shardIndex(key, shards_.size())];
   }
 
-  std::size_t shardCount_;
   std::vector<std::unique_ptr<LruCache<Key, Value>>> shards_;
 };
 

@@ -279,13 +279,15 @@ TEST_CASE("KV deduplication evicts the least recently applied client",
   KvStateMachine restored(std::make_unique<InMemoryKvStore>());
   restored.restore(cppcache::storage::decodeSnapshot(
       cppcache::storage::encodeSnapshot(stateMachine.snapshot())));
-  REQUIRE(restored.apply({KvOperation::Put, "key", "new", "new-client", 1})
-              .applied);
+  for (auto *machine : {&stateMachine, &restored}) {
+    REQUIRE(machine->apply({KvOperation::Put, "key", "new", "new-client", 1})
+                .applied);
 
-  const auto snapshot = restored.snapshot();
-  REQUIRE(snapshot.clients.contains("client-0"));
-  REQUIRE_FALSE(snapshot.clients.contains("client-1"));
-  REQUIRE(snapshot.clients.contains("new-client"));
+    const auto snapshot = machine->snapshot();
+    REQUIRE(snapshot.clients.contains("client-0"));
+    REQUIRE_FALSE(snapshot.clients.contains("client-1"));
+    REQUIRE(snapshot.clients.contains("new-client"));
+  }
 }
 
 TEST_CASE("KV wire codec uses platform-independent big-endian integers",

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace cppcache::raft {
 
@@ -18,10 +20,12 @@ inline Endpoint parseEndpoint(const std::string &text) {
   if (separator == std::string::npos || separator == 0 ||
       separator + 1 == text.size())
     throw std::invalid_argument("endpoint must have host:port form");
-  const auto port = std::stoul(text.substr(separator + 1));
-  if (port == 0 || port > 65535)
-    throw std::invalid_argument("endpoint port is out of range");
-  return {text.substr(0, separator), static_cast<std::uint16_t>(port)};
+  std::uint16_t port{};
+  const auto end = text.data() + text.size();
+  const auto result = std::from_chars(text.data() + separator + 1, end, port);
+  if (result.ec != std::errc{} || result.ptr != end || port == 0)
+    throw std::invalid_argument("endpoint port must be a number in 1..65535");
+  return {text.substr(0, separator), port};
 }
 
 } // namespace cppcache::raft

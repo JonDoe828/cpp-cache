@@ -30,12 +30,14 @@ namespace {
 
 // Workers serving inbound Raft RPCs.
 constexpr int kRaftRpcWorkerCount = 4;
-// Workers serving inbound client requests, kept separate so slow client
-// operations cannot starve Raft RPCs.
-constexpr int kClientWorkerCount = 2;
+// Fewer KV workers than the group commit limit would cap every batch below it.
+static_assert(TcpTransport::kClientWorkerCount >=
+              RaftNode::kMaxGroupCommitEntries);
 constexpr std::size_t kMaxPendingConnections = 128;
 constexpr std::size_t kMaxQueuedClientRequests = 16;
-constexpr std::size_t kMaxQueuedClientBytes = tcp::kMaxFrameSize;
+// Shared by queued requests and the ones KV workers are serving, so more
+// workers do not raise the memory held by client requests.
+constexpr std::size_t kMaxAdmittedClientBytes = tcp::kMaxFrameSize;
 constexpr std::size_t kMaxInboundFrameBytes =
     kRaftRpcWorkerCount * tcp::kMaxInstallSnapshotFrameSize;
 constexpr std::size_t kSmallFrameBytes = 4096;
@@ -113,7 +115,7 @@ void TcpTransport::start(Traffic traffic) {
   for (int index = 0; index < dispatchWorkers; ++index)
     workers_.emplace_back(&TcpTransport::workerLoop, this);
   if (traffic != Traffic::Raft) {
-    for (int index = 0; index < kClientWorkerCount; ++index)
+    for (std::size_t index = 0; index < kClientWorkerCount; ++index)
       clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
   }
   receiveThread_ = std::thread(&TcpTransport::receiveLoop, this, traffic);
@@ -162,47 +164,45 @@ void TcpTransport::stop() {
     for (const auto &connection : clientConnections_)
       ::close(connection.socket);
     clientConnections_.clear();
-    queuedClientBytes_ = 0;
+    admittedClientBytes_ = 0;
   }
 }
 
 std::optional<RequestVoteResponse>
 TcpTransport::requestVote(NodeId target, const RequestVoteRequest &request) {
-  auto payload = call(target, tcp::kRequestVote, tcp::encode(request),
-                      tcp::kRequestVoteResponse);
-  if (!payload)
-    return std::nullopt;
-  return tcp::decodeRequestVoteResponse(*payload);
+  if (const auto payload = call(target, tcp::kRequestVote, tcp::encode(request),
+                                tcp::kRequestVoteResponse))
+    return tcp::decodeRequestVoteResponse(*payload);
+  return std::nullopt;
 }
 
 std::optional<AppendEntriesResponse>
 TcpTransport::appendEntries(NodeId target,
                             const AppendEntriesRequest &request) {
-  auto payload = call(target, tcp::kAppendEntries, tcp::encode(request),
-                      tcp::kAppendEntriesResponse);
-  if (!payload)
-    return std::nullopt;
-  return tcp::decodeAppendEntriesResponse(*payload);
+  if (const auto payload =
+          call(target, tcp::kAppendEntries, tcp::encode(request),
+               tcp::kAppendEntriesResponse))
+    return tcp::decodeAppendEntriesResponse(*payload);
+  return std::nullopt;
 }
 
 std::optional<InstallSnapshotResponse>
 TcpTransport::installSnapshot(NodeId target,
                               const InstallSnapshotRequest &request) {
-  auto payload = call(target, tcp::kInstallSnapshot, tcp::encode(request),
-                      tcp::kInstallSnapshotResponse);
-  if (!payload)
-    return std::nullopt;
-  return tcp::decodeInstallSnapshotResponse(*payload);
+  if (const auto payload =
+          call(target, tcp::kInstallSnapshot, tcp::encode(request),
+               tcp::kInstallSnapshotResponse))
+    return tcp::decodeInstallSnapshotResponse(*payload);
+  return std::nullopt;
 }
 
 std::optional<std::string> TcpTransport::call(NodeId target, std::uint8_t type,
                                               const std::string &payload,
                                               std::uint8_t expectedResponse) {
-  auto endpoint = peers_.find(target);
-  if (endpoint == peers_.end())
-    return std::nullopt;
-  return tcp::callEndpoint(endpoint->second, rpcTimeout_, type, payload,
-                           expectedResponse);
+  if (const auto endpoint = peers_.find(target); endpoint != peers_.end())
+    return tcp::callEndpoint(endpoint->second, rpcTimeout_, type, payload,
+                             expectedResponse);
+  return std::nullopt;
 }
 
 void TcpTransport::receiveLoop(Traffic traffic) {
@@ -409,10 +409,11 @@ void TcpTransport::clientWorkerLoop() {
         return;
       connection = std::move(clientConnections_.front());
       clientConnections_.pop_front();
-      queuedClientBytes_ -= connection.wireBytes;
     }
     handleClientRequest(connection);
     ::close(connection.socket);
+    std::lock_guard<std::mutex> lock(clientQueueMutex_);
+    admittedClientBytes_ -= connection.wireBytes;
   }
 }
 
@@ -436,12 +437,12 @@ bool TcpTransport::handleConnection(const Connection &connection) {
         std::lock_guard<std::mutex> lock(clientQueueMutex_);
         if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||
             clientConnections_.size() >= kMaxQueuedClientRequests ||
-            wireBytes > kMaxQueuedClientBytes - queuedClientBytes_)
+            wireBytes > kMaxAdmittedClientBytes - admittedClientBytes_)
           return false;
         clientConnections_.push_back({socket, request.read,
                                       std::move(request.command), deadline,
                                       wireBytes});
-        queuedClientBytes_ += wireBytes;
+        admittedClientBytes_ += wireBytes;
       }
       clientQueueCondition_.notify_one();
       return true;
@@ -488,15 +489,15 @@ void TcpTransport::handleClientRequest(const ClientConnection &connection) {
         std::chrono::ceil<std::chrono::milliseconds>(remaining);
     tcp::ClientWireResponse response;
     if (connection.read) {
-      const auto result = node_->read(connection.command.key, timeout);
+      auto result = node_->read(connection.command.key, timeout);
       response.status = result.status;
       response.leaderId = result.leaderId;
-      response.value = result.value;
+      response.value = std::move(result.value);
     } else {
-      const auto result = node_->submit(connection.command, timeout);
+      auto result = node_->submit(connection.command, timeout);
       response.status = result.status;
       response.leaderId = result.leaderId;
-      response.applyResult = result.result;
+      response.applyResult = std::move(result.result);
     }
     (void)tcp::sendFrame(connection.socket, tcp::kClientResponse,
                          tcp::encode(response), connection.deadline);

@@ -3,16 +3,21 @@
 #include "TcpProtocol.h"
 
 #include <arpa/inet.h>
+#ifndef __linux__
 #include <fcntl.h>
+#endif
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 namespace cppcache::raft::tcp {
@@ -35,21 +40,41 @@ public:
   Socket(Socket &&other) noexcept
       : descriptor_(std::exchange(other.descriptor_, -1)) {}
 
-  Socket &operator=(Socket &&other) noexcept {
-    if (this != &other) {
-      if (descriptor_ >= 0)
-        ::close(descriptor_);
-      descriptor_ = std::exchange(other.descriptor_, -1);
-    }
-    return *this;
-  }
-
   int get() const { return descriptor_; }
   int release() { return std::exchange(descriptor_, -1); }
 
 private:
   int descriptor_;
 };
+
+using AddressList = std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)>;
+
+AddressList resolve(const Endpoint &endpoint, bool passive) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = passive ? AI_PASSIVE : 0;
+  addrinfo *addresses = nullptr;
+  const std::string port = std::to_string(endpoint.port);
+  const char *host =
+      passive && endpoint.host.empty() ? nullptr : endpoint.host.c_str();
+  if (::getaddrinfo(host, port.c_str(), &hints, &addresses) != 0)
+    return AddressList(nullptr, ::freeaddrinfo);
+  return AddressList(addresses, ::freeaddrinfo);
+}
+
+Socket openNonBlockingSocket(const addrinfo &address) {
+#ifdef __linux__
+  return Socket(::socket(address.ai_family, address.ai_socktype | SOCK_NONBLOCK,
+                         address.ai_protocol));
+#else
+  Socket socket(
+      ::socket(address.ai_family, address.ai_socktype, address.ai_protocol));
+  if (socket.get() < 0 || ::fcntl(socket.get(), F_SETFL, O_NONBLOCK) < 0)
+    return Socket{};
+  return socket;
+#endif
+}
 
 bool waitForSocket(int socket, short events, Deadline deadline) {
   for (;;) {
@@ -69,71 +94,49 @@ bool waitForSocket(int socket, short events, Deadline deadline) {
   }
 }
 
-bool sendAll(int socket, const void *data, std::size_t size,
-             Deadline deadline) {
-  const auto *bytes = static_cast<const char *>(data);
+template <typename Byte, typename Transfer>
+bool transferAll(int socket, Byte *bytes, std::size_t size, Deadline deadline,
+                 short events, int flags, Transfer transfer) {
   while (size > 0) {
     if (Deadline::clock::now() >= deadline)
       return false;
-    const ssize_t sent =
-        ::send(socket, bytes, size, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent <= 0) {
-      if (sent < 0 && errno == EINTR)
+    const ssize_t transferred =
+        transfer(socket, bytes, size, flags | MSG_DONTWAIT);
+    if (transferred <= 0) {
+      if (transferred < 0 && errno == EINTR)
         continue;
-      if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-          waitForSocket(socket, POLLOUT, deadline))
+      if (transferred < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+          waitForSocket(socket, events, deadline))
         continue;
       return false;
     }
-    bytes += sent;
-    size -= static_cast<std::size_t>(sent);
+    bytes += transferred;
+    size -= static_cast<std::size_t>(transferred);
   }
   return true;
 }
 
+bool sendAll(int socket, const void *data, std::size_t size,
+             Deadline deadline) {
+  return transferAll(socket, static_cast<const char *>(data), size, deadline,
+                     POLLOUT, MSG_NOSIGNAL, ::send);
+}
+
 bool receiveAll(int socket, void *data, std::size_t size, Deadline deadline) {
-  auto *bytes = static_cast<char *>(data);
-  while (size > 0) {
-    if (Deadline::clock::now() >= deadline)
-      return false;
-    const ssize_t received = ::recv(socket, bytes, size, MSG_DONTWAIT);
-    if (received <= 0) {
-      if (received < 0 && errno == EINTR)
-        continue;
-      if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-          waitForSocket(socket, POLLIN, deadline))
-        continue;
-      return false;
-    }
-    bytes += received;
-    size -= static_cast<std::size_t>(received);
-  }
-  return true;
+  return transferAll(socket, static_cast<char *>(data), size, deadline, POLLIN,
+                     0, ::recv);
 }
 
 Socket connectTo(const Endpoint &endpoint, Deadline deadline) {
   if (Deadline::clock::now() >= deadline)
     return Socket{};
 
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo *addresses = nullptr;
-  const std::string port = std::to_string(endpoint.port);
-  if (::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &addresses) !=
-      0)
-    return Socket{};
-
-  Socket connected;
-  for (addrinfo *address = addresses;
+  const auto addresses = resolve(endpoint, /*passive=*/false);
+  for (auto *address = addresses.get();
        address && Deadline::clock::now() < deadline;
        address = address->ai_next) {
-    Socket candidate(::socket(address->ai_family, address->ai_socktype,
-                              address->ai_protocol));
+    auto candidate = openNonBlockingSocket(*address);
     if (candidate.get() < 0)
-      continue;
-    const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
-    if (flags < 0 || ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) < 0)
       continue;
 
     const int result = ::connect(candidate.get(), address->ai_addr,
@@ -149,11 +152,9 @@ Socket connectTo(const Endpoint &endpoint, Deadline deadline) {
           error != 0)
         continue;
     }
-    connected = std::move(candidate);
-    break;
+    return candidate;
   }
-  ::freeaddrinfo(addresses);
-  return connected;
+  return Socket{};
 }
 
 } // namespace
@@ -164,8 +165,10 @@ bool sendFrame(int socket, std::uint8_t type, const std::string &payload,
     return false;
   const std::uint32_t size =
       htonl(static_cast<std::uint32_t>(payload.size() + 1));
-  return sendAll(socket, &size, sizeof(size), deadline) &&
-         sendAll(socket, &type, sizeof(type), deadline) &&
+  std::array<std::uint8_t, sizeof(size) + 1> header;
+  std::memcpy(header.data(), &size, sizeof(size));
+  header.back() = type;
+  return sendAll(socket, header.data(), header.size(), deadline) &&
          sendAll(socket, payload.data(), payload.size(), deadline);
 }
 
@@ -188,37 +191,20 @@ receiveFrame(int socket, Deadline deadline) {
 }
 
 int createListener(const Endpoint &endpoint) {
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_PASSIVE;
-  addrinfo *addresses = nullptr;
-  const std::string port = std::to_string(endpoint.port);
-  const char *host = endpoint.host.empty() ? nullptr : endpoint.host.c_str();
-  if (::getaddrinfo(host, port.c_str(), &hints, &addresses) != 0)
-    return -1;
-
-  int listener = -1;
-  for (addrinfo *address = addresses; address; address = address->ai_next) {
-    Socket candidate(::socket(address->ai_family, address->ai_socktype,
-                              address->ai_protocol));
+  const auto addresses = resolve(endpoint, /*passive=*/true);
+  for (auto *address = addresses.get(); address; address = address->ai_next) {
+    auto candidate = openNonBlockingSocket(*address);
     if (candidate.get() < 0)
-      continue;
-    const int flags = ::fcntl(candidate.get(), F_GETFL, 0);
-    if (flags < 0 || ::fcntl(candidate.get(), F_SETFL, flags | O_NONBLOCK) < 0)
       continue;
     int reuse = 1;
     (void)::setsockopt(candidate.get(), SOL_SOCKET, SO_REUSEADDR, &reuse,
                        sizeof(reuse));
     if (::bind(candidate.get(), address->ai_addr,
                static_cast<socklen_t>(address->ai_addrlen)) == 0 &&
-        ::listen(candidate.get(), kListenBacklog) == 0) {
-      listener = candidate.release();
-      break;
-    }
+        ::listen(candidate.get(), kListenBacklog) == 0)
+      return candidate.release();
   }
-  ::freeaddrinfo(addresses);
-  return listener;
+  return -1;
 }
 
 std::optional<std::string> callEndpoint(const Endpoint &endpoint,

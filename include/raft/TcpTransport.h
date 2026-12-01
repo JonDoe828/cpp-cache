@@ -27,6 +27,13 @@ class TcpTransport final : public IRaftTransport {
 public:
   enum class Traffic { Shared, Raft, Client };
 
+  // KV workers are separate from the Raft RPC workers, so slow client writes
+  // cannot starve Raft RPCs. Each one blocks in RaftNode::submit() until its
+  // write is applied, so this is the most client requests one listener keeps
+  // in flight. It matches RaftNode::kMaxGroupCommitEntries so a full group
+  // commit can form.
+  static constexpr std::size_t kClientWorkerCount = 16;
+
   TcpTransport(
       NodeId localId, Endpoint listenEndpoint,
       std::unordered_map<NodeId, Endpoint> peers,
@@ -93,7 +100,8 @@ private:
   std::mutex clientQueueMutex_;
   std::condition_variable clientQueueCondition_;
   std::deque<ClientConnection> clientConnections_;
-  std::size_t queuedClientBytes_{0};
+  // Wire bytes of client requests that are queued or held by a KV worker.
+  std::size_t admittedClientBytes_{0};
 };
 
 } // namespace cppcache::raft
