@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache/ArcCache.h"
+#include "cache/KCachePolicies.h"
 #include "cache/LfuCache.h"
 #include "cache/LruCache.h"
 #include "storage/IKvStore.h"
@@ -32,18 +33,10 @@ public:
 
 private:
   template <typename Key, typename Value>
-  using LfuKCache =
-      cache::KAdmissionCache<Key, Value, cache::LfuCache<Key, Value>>;
-
-  template <typename Key, typename Value>
-  using ArcKCache =
-      cache::KAdmissionCache<Key, Value, cache::ArcCache<Key, Value>>;
-
-  template <typename Key, typename Value>
   using Cache =
       std::variant<cache::LruCache<Key, Value>, cache::LfuCache<Key, Value>,
                    cache::ArcCache<Key, Value>, cache::LruKCache<Key, Value>,
-                   LfuKCache<Key, Value>, ArcKCache<Key, Value>>;
+                   cache::LfuKCache<Key, Value>, cache::ArcKCache<Key, Value>>;
 
   template <typename Key, typename Value>
   static std::unique_ptr<Cache<Key, Value>> makeCache(Policy policy,

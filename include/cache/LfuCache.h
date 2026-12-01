@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include "cache/Sharding.h"
+#include "cache/internal/Sharding.h"
 
 #include <algorithm>
 #include <concepts>
@@ -271,7 +271,7 @@ public:
   ShardedLfuCache(
       std::size_t capacity, int shardCount,
       int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
-      : shardCount_(detail::resolveShardCount(capacity, shardCount)) {
+      : shardCount_(internal::resolveShardCount(capacity, shardCount)) {
     const std::size_t baseSize = capacity / shardCount_;
     const std::size_t remainder = capacity % shardCount_;
 
@@ -304,7 +304,7 @@ public:
 
 private:
   LfuCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[detail::shardIndex(key, shardCount_)];
+    return *shards_[internal::shardIndex(key, shardCount_)];
   }
 
   std::size_t shardCount_;

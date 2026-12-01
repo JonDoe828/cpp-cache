@@ -5,7 +5,7 @@
 #include <functional>
 #include <thread>
 
-namespace cppcache::cache::detail {
+namespace cppcache::cache::internal {
 
 // Chooses how many shards a sharded cache uses. A positive `requested` is
 // honoured; otherwise the hardware concurrency is used. The result is capped
@@ -26,4 +26,4 @@ std::size_t shardIndex(const Key &key, std::size_t shardCount) {
   return std::hash<Key>{}(key) % shardCount;
 }
 
-} // namespace cppcache::cache::detail
+} // namespace cppcache::cache::internal

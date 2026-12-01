@@ -36,6 +36,9 @@ cache.put("key", "value");
 
 `ArcCache`, `LfuCache`, `LruKCache`, `ShardedLruCache`, and
 `ShardedLfuCache` follow the same naming and include layout.
+`cache/KCachePolicies.h` provides `LfuKCache` and `ArcKCache`.
+Public headers sit directly under `include/cache/`. The `internal/` directory
+contains shared implementation headers used by the cache policies.
 Projects that use this repository through `add_subdirectory` can link the
 `cppcache::cache`, `cppcache::storage`, or `cppcache::raft` CMake target.
 
@@ -60,9 +63,10 @@ flowchart LR
     Peer[Peer Raft nodes] <-->|RequestVote / AppendEntries / InstallSnapshot| PeerTransport[TcpTransport Raft]
     ClientTransport --> Node[RaftNode]
     PeerTransport <--> Node
-    Node -->|consensus state| Core[RaftCore]
-    Core -->|term, vote, log, snapshot| RaftStorage[FileRaftStorage]
-    Node -->|committed commands| StateMachine[KvStateMachine]
+    Node -->|grouped writes| Core[RaftCore]
+    Core -->|ordered background save| RaftStorage[FileRaftStorage]
+    Core -->|durable commits| Apply[RaftNode apply worker]
+    Apply -->|apply in order| StateMachine[KvStateMachine]
     StateMachine --> CachedStore[CachedKvStore]
     CachedStore -->|authoritative data| MemoryStore[InMemoryKvStore]
     CachedStore -->|local acceleration| Cache[Selected cache policy]
@@ -79,7 +83,8 @@ flowchart LR
 - `RaftCore` implements elections, log consistency, majority commit, conflict
   repair, persistence, and snapshot compaction/installation.
 - `RaftNode` requests votes and replicates logs independently to each peer,
-  applies committed commands, and serves quorum-confirmed reads.
+  groups file-backed writes, applies durable commits on its apply worker, and
+  serves quorum-confirmed reads.
 - `TcpTransport` accepts bounded, length-prefixed RPCs. With `--peer-listen`,
   client and peer listeners have independent receive loops, connection limits,
   frame buffers, and worker queues. Each accepts only its own request types.

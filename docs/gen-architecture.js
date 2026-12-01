@@ -115,8 +115,8 @@ p1.v("p1-cluster", L(
   "<b>cpp-cache cluster</b> (Raft, 3 nodes, static membership)<br>Separate KV and Raft ports on each node. Parallel RequestVote and AppendEntries across peers."), S.layerLeft, 40, 240, 1220, 250);
 p1.v("p1-n2", L(box("节点 2 · Follower", "KV 127.0.0.1:7002<br>Raft 127.0.0.1:7102<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
   box("Node 2 · Follower", "KV 127.0.0.1:7002<br>Raft 127.0.0.1:7102<br>Raft + KV state machine + local cache (auto policy)")), S.module, 80, 310, 260, 140);
-p1.v("p1-n1", L(box("节点 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
-  box("Node 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>Raft + KV state machine + local cache (auto policy)")), S.module, 520, 310, 260, 140);
+p1.v("p1-n1", L(box("节点 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>写请求合批，先本地落盘再复制"),
+  box("Node 1 · Leader", "KV 127.0.0.1:7001<br>Raft 127.0.0.1:7101<br>Groups writes and persists them before replication")), S.module, 520, 310, 260, 140);
 p1.v("p1-n3", L(box("节点 3 · Follower", "KV 127.0.0.1:7003<br>Raft 127.0.0.1:7103<br>Raft 共识 + KV 状态机 + 本地缓存（自动选策略）"),
   box("Node 3 · Follower", "KV 127.0.0.1:7003<br>Raft 127.0.0.1:7103<br>Raft + KV state machine + local cache (auto policy)")), S.module, 960, 310, 260, 140);
 p1.v("p1-disk", L("<b>本地磁盘</b>（每个节点一个 Raft 状态文件：任期、投票、提交位置、快照、日志）",
@@ -125,29 +125,45 @@ p1.v("p1-f2", box("data/node2.raft"), S.file, 110, 615, 200, 100);
 p1.v("p1-f1", box("data/node1.raft"), S.file, 550, 615, 200, 100);
 p1.v("p1-f3", box("data/node3.raft"), S.file, 990, 615, 200, 100);
 p1.e("p1-client", "p1-n1", L("① 写请求<br>put / append / erase", "1. Write request<br>put / append / erase"), { atX: 620, pos: -0.3, off: [-80, 0], align: "right" });
-p1.e("p1-n1", "p1-client", L("④ 提交并 apply 后回复", "4. Reply after commit and apply"), { atX: 680, pos: 0.3, off: [75, 0], align: "left" });
+p1.e("p1-n1", "p1-client", L("④ 提交并应用后回复", "4. Reply after commit and apply"), { atX: 680, pos: 0.3, off: [75, 0], align: "left" });
 p1.e("p1-n1", "p1-n2", L("② AppendEntries<br>复制日志、心跳", "2. AppendEntries<br>replicate log, heartbeat"), { atY: 355, off: [0, -22] });
 p1.e("p1-n2", "p1-n1", L("③ 写盘后确认", "3. Ack after persisting"), { atY: 410, off: [0, 14] });
 p1.e("p1-n1", "p1-n3", L("② AppendEntries<br>复制日志、心跳", "2. AppendEntries<br>replicate log, heartbeat"), { atY: 355, off: [0, -22] });
 p1.e("p1-n3", "p1-n1", L("③ 写盘后确认", "3. Ack after persisting"), { atY: 410, off: [0, 14] });
 for (const k of ["2", "1", "3"]) p1.e(`p1-n${k}`, `p1-f${k}`, "fsync + rename", { bg: true });
+p1.v("p1-write", L("Leader 写入路径（磁盘模式）", "Leader write path (file-backed)"),
+  S.layer, 40, 754, 1220, 150);
+const writeStages = [
+  [L("合批", "Group commit"), L("每批最多 16 条<br>只有一条时最多等 1 ms", "Up to 16 entries<br>Wait up to 1 ms for a second request")],
+  [L("本地落盘", "Local persistence"), L("后台有序写盘线程保存整批", "Ordered background writer saves the batch")],
+  [L("并行复制", "Parallel replication"), L("只发送已落盘日志<br>Follower 落盘后回 ACK", "Send durable log entries<br>Followers acknowledge after saving")],
+  [L("提交", "Commit"), L("当前任期多数派<br>保存 commitIndex", "Current-term quorum<br>Persist the commit index")],
+  [L("应用并回复", "Apply and reply"), L("应用线程按序更新 KV<br>按日志位置交付结果", "Apply worker updates KV in order<br>Deliver each result by log position")],
+].map(([name, description], i) => p1.v(`p1-write-${i}`, box(name, description),
+  S.module, 60 + i * 240, 790, 220, 64));
+for (let i = 1; i < writeStages.length; ++i)
+  p1.e(writeStages[i - 1], writeStages[i], "");
+p1.v("p1-overlap", L(
+  "第 1 批的提交进度已落盘后，第 2 批可以后台写盘，第 1 批同时可以应用并回复。",
+  "Once batch 1's commit index is durable, its apply and reply can overlap batch 2's disk write."),
+  S.text, 60, 868, 1180, 30);
 p1.v("p1-note", L(
-  "• Leader 拿到多数派（含自己）的确认就能提交本任期的日志。应用日志后回复客户端。<br>" +
-  "• 每次读需要本任期多数派的新确认，还要等本任期已有日志提交。Leader 先应用日志，再读本地状态机。<br>" +
+  "• 3 节点里，Leader 和任意一个 Follower 确认落盘就构成多数派。<br>" +
+  "• 读请求需要本任期的新多数派确认和一条已提交的本任期日志。状态机达到这次读的提交位置后，再读本地 KV。<br>" +
   "• 任何节点都可能当选 Leader；落后太多的节点由 Leader 用 InstallSnapshot 补发快照。<br>" +
   "• 每个节点按自己收到的访问各自选缓存策略，三个节点可以不一样；缓存内容不进快照和 Raft 日志。",
-  "• A majority, including the leader, can commit a current-term entry. The leader applies it before replying.<br>" +
-  "• Each read needs fresh acknowledgements from a majority and a committed entry in the current term. The leader applies the log before reading.<br>" +
+  "• In a three-node cluster, the leader and any one follower form a quorum once both have saved the entry.<br>" +
+  "• Reads need a fresh quorum and a committed entry in the current term. The state machine applies through the read's commit index.<br>" +
   "• Any node can become leader; a follower that falls too far behind receives a snapshot through InstallSnapshot.<br>" +
   "• Each node picks its cache policy from its own traffic, so nodes may differ; cache contents never enter snapshots or the Raft log."),
-  S.text, 40, 760, 1220, 90);
+  S.text, 40, 920, 1220, 90);
 
 // ---------------- Page 2: module layers inside one node ----------------
 const p2 = new Page("layers", L("2 模块分层", "2 Module layers"));
 p2.v("p2-frame", L("<b>cpp_cache_node 模块分层</b>（单个节点进程，上层调用下层）",
-  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 980);
-p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 900);
-p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 900);
+  "<b>cpp_cache_node module layers</b> (one node process; upper layers call lower layers)"), S.frame, 20, 20, 1500, 1040);
+p2.v("p2-tool", L("工具", "Tools"), S.layer, 40, 80, 220, 960);
+p2.v("p2-qa", L("质量保障", "Quality"), S.layer, 1280, 80, 220, 960);
 const sideY = [130, 350, 570, 790];
 [["cpp_cache_cli", L("命令行客户端", "Command-line client")],
  ["TcpKvClient", L("找 Leader、重试，重试带同一 requestId", "Finds the leader; retries reuse the same requestId")],
@@ -190,29 +206,32 @@ receivePath("p2-rx-peer", 303,
   [L("Raft 节点端口", "Raft peer port"), L("--peer-listen · 节点间 RPC", "--peer-listen · Peer RPCs")],
   [L("Raft RPC 工作线程", "Raft RPC workers"), L("投票、心跳、日志复制、快照", "Votes, heartbeats, replication, snapshots")]);
 row("p2-raft", L("共识层 · raft_lib", "Consensus · raft_lib"), 280, 390, 980, [
-  ["RaftNode", L("选举与心跳定时<br>每个对端各有投票线程和复制线程<br>提交后按序应用，读请求需多数派确认",
-    "Election and heartbeat timers<br>Separate vote and replication workers per peer<br>Ordered apply and quorum-confirmed reads")],
-  ["RaftCore", L("纯协议状态机：选举、日志一致性、多数派提交、快照",
-    "Protocol state machine: election, log consistency, majority commit, snapshots")]], 460);
+  ["RaftNode", L("选举、心跳和多数派读确认<br>各对端独立投票和复制", "Elections, heartbeats and quorum reads<br>Vote and replication workers per peer")],
+  ["RaftCore", L("日志匹配、提交和快照<br>复制只使用已落盘的日志", "Log matching, commit and snapshots<br>Replicates the durable log prefix")],
+  [L("合批协调线程", "Group commit worker"), L("合并待写请求<br>写盘前按 index 和 term 登记结果槽", "Groups pending proposals<br>Registers result slots by index and term")],
+  [L("应用线程", "Apply worker"), L("按序应用已持久提交的日志<br>交付结果时使用独立的短时锁", "Applies durable commits in order<br>Delivers results under a short-lived lock")]], 220);
 row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 280, 540, 480, [
-  ["KvStateMachine", L("确定性 apply，按 clientId 去重", "Deterministic apply, dedup by clientId")],
+  ["KvStateMachine", L("确定性应用<br>按 clientId 和 requestId 去重", "Deterministic apply<br>Dedup by clientId and requestId")],
   ["KvCodec", L("命令与快照编码", "Command and snapshot encoding")]], 210);
 row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 540, 480, [
-  ["FileRaftStorage", L("临时文件 + fsync + rename", "Temp file + fsync + rename")],
-  ["MemoryRaftStorage", L("只放内存，测试与基准用", "In memory, for tests and benchmarks")]], 210);
+  ["FileRaftStorage", L("后台有序保存全量状态<br>临时文件 + fsync + rename", "Ordered background saves of full state<br>Temp file + fsync + rename")],
+  ["MemoryRaftStorage", L("同步保存到内存<br>用于测试和基准", "Inline saves in memory<br>Used for tests and benchmarks")]], 210);
 row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_lib · IKvStore"), 280, 690, 980, [
   ["CachedKvStore", L("IKvStore 装饰器：读先查缓存，未命中回源；写、删、恢复前先失效",
     "IKvStore decorator: cache first, read-through on miss; invalidates before write, erase, restore")],
   [L("Auto 选策略", "Auto policy"), L("默认从 LRU-K 起步<br>每 4,096 条样本回放六种策略<br>读命中数更高才切换",
     "Starts with LRU-K<br>Replays 6 policies per 4,096 sampled operations<br>Switches only for more read hits")],
   ["InMemoryKvStore", L("哈希表 + 读写锁，权威数据", "Hash map + reader-writer lock, authoritative data")]], 300);
-row("p2-cache", L("缓存层 · cache_lib（header-only）· ICachePolicy", "Cache · cache_lib (header-only) · ICachePolicy"), 280, 840, 980, [
-  ["LruCache", L("哈希表 + 双向链表", "Hash map + doubly linked list")],
+row("p2-cache", L("缓存层 · 公开头文件 include/cache/ · ICachePolicy", "Cache · Public headers in include/cache/ · ICachePolicy"), 280, 840, 980, [
+  ["LruCache · LruKCache", L("公开入口 LruCache.h", "Public header LruCache.h")],
   ["LfuCache", L("频次桶，带老化", "Frequency buckets with aging")],
   ["ArcCache", L("自适应，带幽灵表", "Adaptive, with ghost lists")],
-  ["KAdmissionCache", L("K 次访问后进入主缓存<br>LRU-K / LFU-K / ARC-K",
-    "Enters the main cache after K accesses<br>LRU-K / LFU-K / ARC-K")],
-  ["Sharded*Cache", L("按 key 分片，降锁竞争", "Sharded by key, less lock contention")]], 176);
+  ["LfuKCache · ArcKCache", L("公开入口 KCachePolicies.h", "Public header KCachePolicies.h")],
+  ["ShardedLruCache<br>ShardedLfuCache", L("按 key 分片，降锁竞争", "Sharded by key, less lock contention")]], 176, 200);
+p2.v("p2-cache-internal", box("cache/internal/", L(
+  "KAdmissionCache.h · K 次访问后进入主缓存　|　Sharding.h · 计算分片数和 key 路由",
+  "KAdmissionCache.h · Admission after K accesses　|　Sharding.h · Shard count and key routing")),
+  S.module, 300, 969, 940, 53);
 
 fs.writeFileSync(process.argv[2], `<mxfile host="drawio">${p1.xml()}${p2.xml()}</mxfile>`);
 console.log("wrote", process.argv[2]);

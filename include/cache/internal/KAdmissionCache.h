@@ -5,17 +5,15 @@
 #include <mutex>
 #include <optional>
 
-namespace cppcache::cache {
-
-// The public LruCache header supplies the bounded history used here.
-template <typename Key, typename Value> class LruCache;
+namespace cppcache::cache::internal {
 
 // A key is admitted to the main cache only after k accesses, so
 // one-off keys do not evict hot ones. Access counts live in a bounded LRU
 // history list; only `put` creates history entries (a `get` of an unknown key
 // does not), and the value is parked in the history entry until admission.
 // History operations add O(1) average work.
-template <typename Key, typename Value, typename Policy>
+template <typename Key, typename Value, typename Policy,
+          template <typename, typename> class HistoryCache>
 class KAdmissionCache : public Policy {
 public:
   // Without history capacity, access counts cannot accumulate and no key could
@@ -103,7 +101,7 @@ private:
   const std::size_t admissionThreshold_;
   // Serializes operations that span the main cache and history.
   std::mutex admissionMutex_;
-  LruCache<Key, HistoryEntry> historyCache_;
+  HistoryCache<Key, HistoryEntry> historyCache_;
 };
 
-} // namespace cppcache::cache
+} // namespace cppcache::cache::internal

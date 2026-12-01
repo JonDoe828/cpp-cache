@@ -4,6 +4,7 @@
 
 #include "cache/ArcCache.h"
 #include "cache/ICachePolicy.h"
+#include "cache/KCachePolicies.h"
 #include "cache/LfuCache.h"
 #include "cache/LruCache.h"
 
@@ -18,9 +19,10 @@
 #include <vector>
 
 using cppcache::cache::ArcCache;
+using cppcache::cache::ArcKCache;
 using cppcache::cache::ICachePolicy;
-using cppcache::cache::KAdmissionCache;
 using cppcache::cache::LfuCache;
+using cppcache::cache::LfuKCache;
 using cppcache::cache::LruCache;
 using cppcache::cache::LruKCache;
 
@@ -77,8 +79,8 @@ private:
   LfuCache<int, std::string> lfu_;
   ArcCache<int, std::string> arc_;
   LruKCache<int, std::string> lruK_;
-  KAdmissionCache<int, std::string, LfuCache<int, std::string>> lfuK_;
-  KAdmissionCache<int, std::string, ArcCache<int, std::string>> arcK_;
+  LfuKCache<int, std::string> lfuK_;
+  ArcKCache<int, std::string> arcK_;
   LfuCache<int, std::string> lfuAging_;
 };
 

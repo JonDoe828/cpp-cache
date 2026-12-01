@@ -1,5 +1,10 @@
 #include "storage/CachedKvStore.h"
 
+#include "cache/ArcCache.h"
+#include "cache/KCachePolicies.h"
+#include "cache/LfuCache.h"
+#include "cache/LruCache.h"
+
 #include <array>
 #include <functional>
 #include <new>
@@ -45,11 +50,11 @@ CachedKvStore::makeCache(Policy policy, std::size_t capacity) {
         admissionThreshold);
   case Policy::LfuK:
     return std::make_unique<Cache<Key, Value>>(
-        std::in_place_type<LfuKCache<Key, Value>>, capacity, capacity,
+        std::in_place_type<cache::LfuKCache<Key, Value>>, capacity, capacity,
         admissionThreshold);
   case Policy::ArcK:
     return std::make_unique<Cache<Key, Value>>(
-        std::in_place_type<ArcKCache<Key, Value>>, capacity, capacity,
+        std::in_place_type<cache::ArcKCache<Key, Value>>, capacity, capacity,
         admissionThreshold);
   case Policy::Auto:
     break;

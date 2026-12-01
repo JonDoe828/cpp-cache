@@ -1,8 +1,8 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include "cache/Sharding.h"
-#include "cache/detail/KAdmissionCache.h"
+#include "cache/internal/KAdmissionCache.h"
+#include "cache/internal/Sharding.h"
 
 #include <concepts>
 #include <cstddef>
@@ -131,9 +131,12 @@ private:
 };
 
 template <typename Key, typename Value>
-class LruKCache : public KAdmissionCache<Key, Value, LruCache<Key, Value>> {
+class LruKCache : public internal::KAdmissionCache<Key, Value,
+                                                  LruCache<Key, Value>,
+                                                  LruCache> {
 public:
-  using KAdmissionCache<Key, Value, LruCache<Key, Value>>::KAdmissionCache;
+  using internal::KAdmissionCache<Key, Value, LruCache<Key, Value>,
+                                  LruCache>::KAdmissionCache;
 };
 
 // LRU cache split into independent shards to reduce lock contention. A key
@@ -145,7 +148,7 @@ public:
   // Capacity is divided as evenly as possible across the shards. A
   // non-positive `shardCount` selects the hardware concurrency.
   ShardedLruCache(std::size_t capacity, int shardCount)
-      : shardCount_(detail::resolveShardCount(capacity, shardCount)) {
+      : shardCount_(internal::resolveShardCount(capacity, shardCount)) {
     const std::size_t baseSize = capacity / shardCount_;
     const std::size_t remainder = capacity % shardCount_;
     for (std::size_t i = 0; i < shardCount_; ++i) {
@@ -170,7 +173,7 @@ public:
 
 private:
   LruCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[detail::shardIndex(key, shardCount_)];
+    return *shards_[internal::shardIndex(key, shardCount_)];
   }
 
   std::size_t shardCount_;
