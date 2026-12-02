@@ -45,6 +45,7 @@ public:
   std::size_t size() const;
 
   KvSnapshot snapshot() const;
+  static void validateSnapshot(const KvSnapshot &snapshot);
   void restore(const KvSnapshot &snapshot);
 
 private:

@@ -32,15 +32,15 @@ RaftCore::RaftCore(NodeId id, std::vector<NodeId> peers,
   quorumMatches_.reserve(peers_.size());
 
   PersistedRaftState state = storage_->load();
+  if (!hasValidRaftProgress(state))
+    throw std::invalid_argument("invalid persisted Raft progress");
   currentTerm_ = state.currentTerm;
   votedFor_ = state.votedFor;
   log_ = std::move(state.log);
   snapshotIndex_ = state.snapshotIndex;
   snapshotTerm_ = state.snapshotTerm;
   snapshot_ = std::move(state.snapshot);
-  commitIndex_ =
-      std::max(snapshotIndex_,
-               std::min(state.commitIndex, snapshotIndex_ + log_.size()));
+  commitIndex_ = state.commitIndex;
   deliveredIndex_ = snapshotIndex_;
   durableTerm_ = currentTerm_;
   durableLastIndex_ = lastLogIndexLocked();
@@ -83,7 +83,13 @@ std::optional<RequestVoteRequest> RaftCore::tryStartElection(
 }
 
 RequestVoteRequest RaftCore::startElectionLocked(StateLock &lock) {
-  currentTerm_ = std::max(currentTerm_, observedTerm_) + 1;
+  const Term latestTerm = std::max(currentTerm_, observedTerm_);
+  if (latestTerm == std::numeric_limits<Term>::max())
+    throw std::overflow_error("Raft term exhausted");
+  // Any election win needs one slot for the new leader's no-op.
+  if (lastLogIndexLocked() == std::numeric_limits<LogIndex>::max() - 1)
+    throw std::overflow_error("Raft log index exhausted");
+  currentTerm_ = latestTerm + 1;
   role_ = Role::Candidate;
   leaderId_.reset();
   votedFor_ = id_;
@@ -130,6 +136,8 @@ RaftCore::handleRequestVote(const RequestVoteRequest &request) {
 
 bool RaftCore::recordVote(NodeId peer, const RequestVoteResponse &response,
                           std::optional<Term> requestTerm) {
+  if (!isPeer(peer))
+    return false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     requireUsableLocked();
@@ -187,8 +195,6 @@ void RaftCore::stepDownLocked(Term term, std::optional<NodeId> leader) {
 }
 
 void RaftCore::becomeLeaderLocked(StateLock &lock) {
-  role_ = Role::Leader;
-  leaderId_ = id_;
   log_.push_back({currentTerm_, {storage::KvOperation::NoOp, "", "", "", 0}});
   const LogIndex next = lastLogIndexLocked() + 1;
   peerProgress_.clear();
@@ -196,6 +202,12 @@ void RaftCore::becomeLeaderLocked(StateLock &lock) {
     peerProgress_.emplace(peer, PeerProgress{next, 0});
   advanceCommitIndexLocked();
   persistLocked(lock);
+
+  // A higher term may arrive while the new leader's no-op is being saved.
+  if (currentTerm_ < observedTerm_)
+    return;
+  role_ = Role::Leader;
+  leaderId_ = id_;
 }
 
 // Log append and replication.
@@ -208,13 +220,27 @@ std::optional<LogPosition>
 RaftCore::appendBatch(std::span<storage::KvCommand> commands,
                       std::optional<Term> expectedTerm,
                       const std::function<void(LogPosition)> &onAppended) {
+  return appendPreparedBatch(expectedTerm, [commands] { return commands; },
+                             onAppended);
+}
+
+std::optional<LogPosition> RaftCore::appendPreparedBatch(
+    std::optional<Term> expectedTerm,
+    const std::function<std::span<storage::KvCommand>()> &prepare,
+    const std::function<void(LogPosition)> &onAppended) {
   std::lock_guard<std::mutex> operation(mutationMutex_);
   StateLock lock(mutex_);
   waitForPersistence(lock);
-  if (commands.empty() || role_ != Role::Leader || currentTerm_ < observedTerm_ ||
+  if (role_ != Role::Leader || currentTerm_ < observedTerm_ ||
       (expectedTerm && currentTerm_ != *expectedTerm))
     return std::nullopt;
-  const LogPosition first{lastLogIndexLocked() + 1, currentTerm_};
+  const auto commands = prepare();
+  if (commands.empty())
+    return std::nullopt;
+  const auto lastIndex = lastLogIndexLocked();
+  if (commands.size() >= std::numeric_limits<LogIndex>::max() - lastIndex)
+    throw std::overflow_error("Raft log index exhausted");
+  const LogPosition first{lastIndex + 1, currentTerm_};
   const auto oldSize = log_.size();
   try {
     for (auto &command : commands)
@@ -318,6 +344,10 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
         return left.term == right.term;
       });
   if (incoming != request.entries.end()) {
+    const auto conflictIndex = snapshotIndex_ + 1 +
+                               static_cast<LogIndex>(local - log_.begin());
+    if (conflictIndex <= commitIndex_)
+      return rejectWithHint(conflictIndex);
     log_.erase(local, log_.end());
     log_.insert(log_.end(), incoming, request.entries.end());
     persistentStateChanged = true;
@@ -349,6 +379,8 @@ bool RaftCore::canRefreshElectionDeadline(
 bool RaftCore::recordAppendEntriesResponse(
     NodeId peer, const AppendEntriesRequest &request,
     const AppendEntriesResponse &response, bool deferPersistence) {
+  if (!isPeer(peer))
+    return false;
   deferPersistence = deferPersistence && usesAsyncStorage();
   StateLock operation(mutationMutex_, std::defer_lock);
   if (!deferPersistence) {
@@ -378,8 +410,11 @@ bool RaftCore::recordAppendEntriesResponse(
       response.term != currentTerm_)
     return false;
 
-  auto &progress = peerProgress_[peer];
+  auto &progress = peerProgress_.at(peer);
   if (response.success) {
+    if (!response.acknowledges(request) ||
+        response.matchIndex > durableLastIndex_)
+      return false;
     const LogIndex previousCommit = commitIndex_;
     progress.matchIndex = std::max(progress.matchIndex, response.matchIndex);
     progress.nextIndex = progress.matchIndex + 1;
@@ -396,7 +431,9 @@ bool RaftCore::recordAppendEntriesResponse(
       return true;
     }
   } else {
-    progress.nextIndex = std::max<LogIndex>(1, response.nextIndexHint);
+    progress.nextIndex =
+        std::clamp(response.nextIndexHint, progress.matchIndex + 1,
+                   durableLastIndex_ + 1);
   }
   return false;
 }
@@ -486,6 +523,8 @@ RaftCore::makeInstallSnapshot(NodeId peer) const {
 
 InstallSnapshotResponse
 RaftCore::handleInstallSnapshot(const InstallSnapshotRequest &request) {
+  if (request.lastIncludedIndex == std::numeric_limits<LogIndex>::max())
+    return {currentTerm(), false};
   observeTerm(request.term);
   std::lock_guard<std::mutex> operation(mutationMutex_);
   StateLock lock(mutex_);
@@ -495,6 +534,13 @@ RaftCore::handleInstallSnapshot(const InstallSnapshotRequest &request) {
 
   bool persistentStateChanged = request.term > currentTerm_;
   stepDownLocked(request.term, request.leaderId);
+  if (request.lastIncludedIndex >= snapshotIndex_ &&
+      request.lastIncludedIndex <= commitIndex_ &&
+      termAt(request.lastIncludedIndex) != request.lastIncludedTerm) {
+    if (persistentStateChanged)
+      persistLocked(lock);
+    return {currentTerm_, false};
+  }
   if (request.lastIncludedIndex > snapshotIndex_) {
     if (request.lastIncludedIndex <= lastLogIndexLocked() &&
         termAt(request.lastIncludedIndex) == request.lastIncludedTerm) {
@@ -520,6 +566,8 @@ RaftCore::handleInstallSnapshot(const InstallSnapshotRequest &request) {
 void RaftCore::recordInstallSnapshotResponse(
     NodeId peer, const InstallSnapshotRequest &request,
     const InstallSnapshotResponse &response) {
+  if (!isPeer(peer))
+    return;
   StateLock operation(mutationMutex_, std::defer_lock);
   StateLock lock(mutex_);
   if (response.term > currentTerm_) {
@@ -537,8 +585,9 @@ void RaftCore::recordInstallSnapshotResponse(
   requireUsableLocked();
   if (role_ == Role::Leader && currentTerm_ >= observedTerm_ &&
       request.term == currentTerm_ &&
-      response.term == currentTerm_ && response.success) {
-    auto &progress = peerProgress_[peer];
+      response.term == currentTerm_ && response.success &&
+      request.lastIncludedIndex <= durableSnapshotIndex_) {
+    auto &progress = peerProgress_.at(peer);
     progress.matchIndex =
         std::max(progress.matchIndex, request.lastIncludedIndex);
     progress.nextIndex = progress.matchIndex + 1;
@@ -677,6 +726,10 @@ std::optional<Term> RaftCore::leaderTerm() const {
 std::optional<NodeId> RaftCore::leaderId() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return leaderId_;
+}
+
+bool RaftCore::isPeer(NodeId peer) const noexcept {
+  return std::find(peers_.begin(), peers_.end(), peer) != peers_.end();
 }
 
 bool RaftCore::hasMajority(std::size_t memberCount) const noexcept {

@@ -5,6 +5,25 @@
 #include <utility>
 
 namespace cppcache::storage {
+namespace {
+
+std::map<std::uint64_t, std::string>
+indexSnapshotClients(const KvSnapshot &snapshot) {
+  if (snapshot.clients.size() > KvStateMachine::kMaxTrackedClients)
+    throw std::invalid_argument("snapshot has too many client records");
+
+  std::map<std::uint64_t, std::string> clientsBySequence;
+  for (const auto &[clientId, record] : snapshot.clients) {
+    if (clientId.empty() || record.requestId == 0 ||
+        record.applySequence == 0 ||
+        record.applySequence > snapshot.lastApplySequence ||
+        !clientsBySequence.emplace(record.applySequence, clientId).second)
+      throw std::invalid_argument("snapshot has invalid client records");
+  }
+  return clientsBySequence;
+}
+
+} // namespace
 
 KvStateMachine::KvStateMachine(std::unique_ptr<IKvStore> store)
     : store_(std::move(store)) {
@@ -13,6 +32,8 @@ KvStateMachine::KvStateMachine(std::unique_ptr<IKvStore> store)
 }
 
 ApplyResult KvStateMachine::apply(const KvCommand &command) {
+  if (!isValidKvOperation(command.operation))
+    throw std::invalid_argument("invalid KV operation");
   if (command.operation == KvOperation::NoOp)
     return {true, std::nullopt};
   if (command.clientId.empty())
@@ -88,19 +109,12 @@ KvSnapshot KvStateMachine::snapshot() const {
   return {store_->snapshot(), clients_, lastApplySequence_};
 }
 
+void KvStateMachine::validateSnapshot(const KvSnapshot &snapshot) {
+  (void)indexSnapshotClients(snapshot);
+}
+
 void KvStateMachine::restore(const KvSnapshot &snapshot) {
-  if (snapshot.clients.size() > kMaxTrackedClients)
-    throw std::invalid_argument("snapshot has too many client records");
-
-  std::map<std::uint64_t, std::string> clientsBySequence;
-  for (const auto &[clientId, record] : snapshot.clients) {
-    if (clientId.empty() || record.requestId == 0 ||
-        record.applySequence == 0 ||
-        record.applySequence > snapshot.lastApplySequence ||
-        !clientsBySequence.emplace(record.applySequence, clientId).second)
-      throw std::invalid_argument("snapshot has invalid client records");
-  }
-
+  auto clientsBySequence = indexSnapshotClients(snapshot);
   std::lock_guard<std::mutex> lock(mutex_);
   store_->restore(snapshot.entries);
   clients_ = snapshot.clients;

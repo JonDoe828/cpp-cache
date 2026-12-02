@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -51,7 +52,10 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 4) {
+  const std::string_view operation = argc > 2 ? argv[2] : "";
+  const bool keyOnly = operation == "get" || operation == "erase";
+  const bool keyAndValue = operation == "put" || operation == "append";
+  if (!(keyOnly && argc == 4) && !(keyAndValue && argc == 5)) {
     printUsage();
     return 2;
   }
@@ -60,7 +64,6 @@ int main(int argc, char **argv) {
     // default timeouts) before the client gives up.
     cppcache::raft::TcpKvClient client(parseServers(argv[1]),
                                        std::chrono::seconds(3));
-    const std::string operation = argv[2];
     const std::string key = argv[3];
     if (operation == "get") {
       const auto result = client.get(key);
@@ -76,15 +79,12 @@ int main(int argc, char **argv) {
     constexpr std::uint64_t id = 1;
     const std::string stableClientId = clientId();
     cppcache::raft::SubmitResult result;
-    if (operation == "put" && argc == 5) {
+    if (operation == "put") {
       result = client.put(key, argv[4], stableClientId, id);
-    } else if (operation == "append" && argc == 5) {
+    } else if (operation == "append") {
       result = client.append(key, argv[4], stableClientId, id);
-    } else if (operation == "erase" && argc == 4) {
-      result = client.erase(key, stableClientId, id);
     } else {
-      printUsage();
-      return 2;
+      result = client.erase(key, stableClientId, id);
     }
     if (result.status != cppcache::raft::ClientStatus::Committed)
       return 1;

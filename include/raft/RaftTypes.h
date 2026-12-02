@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -49,6 +50,13 @@ struct AppendEntriesResponse {
   bool success{false};
   LogIndex matchIndex{0};
   LogIndex nextIndexHint{1};
+
+  bool acknowledges(const AppendEntriesRequest &request) const noexcept {
+    return success && term == request.term &&
+           matchIndex < std::numeric_limits<LogIndex>::max() &&
+           matchIndex >= request.previousLogIndex &&
+           matchIndex - request.previousLogIndex == request.entries.size();
+  }
 };
 
 struct InstallSnapshotRequest {
@@ -73,6 +81,14 @@ struct PersistedRaftState {
   LogIndex commitIndex{0};
   std::vector<LogEntry> log;
 };
+
+inline bool hasValidRaftProgress(const PersistedRaftState &state) noexcept {
+  // Keep one index available for a peer's next index, even at the end.
+  return state.log.size() <
+             std::numeric_limits<LogIndex>::max() - state.snapshotIndex &&
+         state.commitIndex >= state.snapshotIndex &&
+         state.commitIndex - state.snapshotIndex <= state.log.size();
+}
 
 struct LogPosition {
   LogIndex index{0};

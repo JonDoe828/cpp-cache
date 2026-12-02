@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -74,6 +75,13 @@ TcpTransport::TcpTransport(NodeId localId, Endpoint listenEndpoint,
       peers_(std::move(peers)), rpcTimeout_(rpcTimeout) {
   if (listenEndpoint_.port == 0 || rpcTimeout_ <= std::chrono::milliseconds(0))
     throw std::invalid_argument("invalid TCP transport configuration");
+
+  std::set<std::pair<std::string_view, std::uint16_t>> endpoints;
+  endpoints.emplace(listenEndpoint_.host, listenEndpoint_.port);
+  for (const auto &[id, endpoint] : peers_) {
+    if (id != localId_ && !endpoints.emplace(endpoint.host, endpoint.port).second)
+      throw std::invalid_argument("Raft peers must use distinct TCP endpoints");
+  }
 }
 
 TcpTransport::~TcpTransport() { stop(); }
@@ -90,35 +98,37 @@ void TcpTransport::start(Traffic traffic) {
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true))
     return;
-  listenSocket_ = tcp::createListener(listenEndpoint_);
-  if (listenSocket_ < 0) {
-    running_.store(false);
-    throw std::runtime_error("failed to listen on TCP endpoint " +
-                             listenEndpoint_.host + ':' +
-                             std::to_string(listenEndpoint_.port));
-  }
+  try {
+    listenSocket_ = tcp::createListener(listenEndpoint_);
+    if (listenSocket_ < 0)
+      throw std::runtime_error("failed to listen on TCP endpoint " +
+                               listenEndpoint_.host + ':' +
+                               std::to_string(listenEndpoint_.port));
 #ifdef __linux__
-  epollFd_ = ::epoll_create1(EPOLL_CLOEXEC);
-  epoll_event listener{};
-  listener.events = EPOLLIN;
-  listener.data.fd = listenSocket_;
-  if (epollFd_ < 0 ||
-      ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenSocket_, &listener) != 0) {
-    const int error = errno;
-    stop();
-    throw std::system_error(error, std::generic_category(),
-                            "failed to monitor TCP listener");
-  }
+    epollFd_ = ::epoll_create1(EPOLL_CLOEXEC);
+    epoll_event listener{};
+    listener.events = EPOLLIN;
+    listener.data.fd = listenSocket_;
+    if (epollFd_ < 0 ||
+        ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenSocket_, &listener) != 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(),
+                              "failed to monitor TCP listener");
+    }
 #endif
-  const int dispatchWorkers =
-      traffic == Traffic::Client ? 1 : kRaftRpcWorkerCount;
-  for (int index = 0; index < dispatchWorkers; ++index)
-    workers_.emplace_back(&TcpTransport::workerLoop, this);
-  if (traffic != Traffic::Raft) {
-    for (std::size_t index = 0; index < kClientWorkerCount; ++index)
-      clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
+    const int dispatchWorkers =
+        traffic == Traffic::Client ? 1 : kRaftRpcWorkerCount;
+    for (int index = 0; index < dispatchWorkers; ++index)
+      workers_.emplace_back(&TcpTransport::workerLoop, this);
+    if (traffic != Traffic::Raft) {
+      for (std::size_t index = 0; index < kClientWorkerCount; ++index)
+        clientWorkers_.emplace_back(&TcpTransport::clientWorkerLoop, this);
+    }
+    receiveThread_ = std::thread(&TcpTransport::receiveLoop, this, traffic);
+  } catch (...) {
+    stop();
+    throw;
   }
-  receiveThread_ = std::thread(&TcpTransport::receiveLoop, this, traffic);
 }
 
 void TcpTransport::stop() {
@@ -170,30 +180,28 @@ void TcpTransport::stop() {
 
 std::optional<RequestVoteResponse>
 TcpTransport::requestVote(NodeId target, const RequestVoteRequest &request) {
-  if (const auto payload = call(target, tcp::kRequestVote, tcp::encode(request),
-                                tcp::kRequestVoteResponse))
-    return tcp::decodeRequestVoteResponse(*payload);
-  return std::nullopt;
+  return tcp::tryDecodeResponse(
+      call(target, tcp::kRequestVote, tcp::encode(request),
+           tcp::kRequestVoteResponse),
+      tcp::decodeRequestVoteResponse);
 }
 
 std::optional<AppendEntriesResponse>
 TcpTransport::appendEntries(NodeId target,
                             const AppendEntriesRequest &request) {
-  if (const auto payload =
-          call(target, tcp::kAppendEntries, tcp::encode(request),
-               tcp::kAppendEntriesResponse))
-    return tcp::decodeAppendEntriesResponse(*payload);
-  return std::nullopt;
+  return tcp::tryDecodeResponse(
+      call(target, tcp::kAppendEntries, tcp::encode(request),
+           tcp::kAppendEntriesResponse),
+      tcp::decodeAppendEntriesResponse);
 }
 
 std::optional<InstallSnapshotResponse>
 TcpTransport::installSnapshot(NodeId target,
                               const InstallSnapshotRequest &request) {
-  if (const auto payload =
-          call(target, tcp::kInstallSnapshot, tcp::encode(request),
-               tcp::kInstallSnapshotResponse))
-    return tcp::decodeInstallSnapshotResponse(*payload);
-  return std::nullopt;
+  return tcp::tryDecodeResponse(
+      call(target, tcp::kInstallSnapshot, tcp::encode(request),
+           tcp::kInstallSnapshotResponse),
+      tcp::decodeInstallSnapshotResponse);
 }
 
 std::optional<std::string> TcpTransport::call(NodeId target, std::uint8_t type,

@@ -189,19 +189,20 @@ TEST_CASE("LRU-K: key never put cannot be promoted (returns default value)",
 
 TEST_CASE("LRU-K: promotion triggers main cache eviction by LRU order",
           "[lruk]") {
-  // Main capacity 1 makes evictions easy to observe.
-  LruKCache<int, std::string> cache(1, 10, 2);
+  LruKCache<int, std::string> cache(2, 10, 2);
 
   cache.put(1, "a");
-  REQUIRE(cache.get(1) == "a"); // admitted to the main cache
-
+  REQUIRE(cache.get(1) == "a");
   cache.put(2, "b");
-  REQUIRE(cache.get(2) == "b"); // admitted, evicting 1 from the main cache
-
-  // 1 was evicted, and its history entry was dropped on admission, so the
-  // value cannot be recovered.
-  REQUIRE(cache.get(1).empty());
   REQUIRE(cache.get(2) == "b");
+
+  REQUIRE(cache.get(1) == "a"); // Refresh key 1 after admitting key 2.
+  cache.put(3, "c");
+  REQUIRE(cache.get(3) == "c");
+
+  REQUIRE(cache.get(2).empty());
+  REQUIRE(cache.get(1) == "a");
+  REQUIRE(cache.get(3) == "c");
 }
 
 TEST_CASE("LRU-K: polymorphic get uses history promotion", "[lruk]") {

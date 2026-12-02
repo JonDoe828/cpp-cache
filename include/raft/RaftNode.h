@@ -139,7 +139,9 @@ private:
   std::atomic<std::int64_t> electionDeadlineMillis_{0};
   std::chrono::steady_clock::time_point lastHeartbeat_{};
 
-  // Guards vote scheduling, replication scheduling, and read confirmations.
+  // Serializes election transitions, including their persistence.
+  std::mutex electionMutex_;
+  // Guards scheduling and read confirmations. Keep it out of disk waits.
   std::mutex replicationMutex_;
   std::condition_variable electionChanged_;
   std::condition_variable replicationChanged_;

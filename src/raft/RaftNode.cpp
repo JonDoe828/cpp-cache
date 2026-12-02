@@ -3,6 +3,7 @@
 #include "storage/KvCodec.h"
 
 #include <algorithm>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -47,6 +48,8 @@ RaftNode::RaftNode(NodeId id, std::vector<NodeId> peers,
     peerWorkers_.push_back({peer, {}, {}});
 
   const std::string persistedSnapshot = core_.snapshot();
+  if (persistedSnapshot.empty() && core_.snapshotIndex() != 0)
+    throw std::runtime_error("missing KV snapshot for compacted Raft log");
   if (!persistedSnapshot.empty())
     stateMachine_->restore(storage::decodeSnapshot(persistedSnapshot));
   applyCommitted();
@@ -165,8 +168,10 @@ InstallSnapshotResponse
 RaftNode::handleInstallSnapshot(const InstallSnapshotRequest &request) {
   std::optional<storage::KvSnapshot> decodedSnapshot;
   if (request.term >= core_.currentTerm() &&
-      request.lastIncludedIndex > core_.snapshotIndex())
+      request.lastIncludedIndex > core_.snapshotIndex()) {
     decodedSnapshot = storage::decodeSnapshot(request.snapshot);
+    storage::KvStateMachine::validateSnapshot(*decodedSnapshot);
+  }
 
   InstallSnapshotResponse response;
   {
@@ -186,7 +191,7 @@ RaftNode::handleInstallSnapshot(const InstallSnapshotRequest &request) {
         lastSnapshotAttemptIndex_ =
             std::max(lastSnapshotAttemptIndex_, request.lastIncludedIndex);
     } catch (...) {
-      // The core may have installed a snapshot the state machine rejected;
+      // The core may have installed a snapshot the store failed to restore;
       // stop answering rather than continue with a diverged state.
       core_.halt();
       throw;
@@ -199,6 +204,8 @@ RaftNode::handleInstallSnapshot(const InstallSnapshotRequest &request) {
 
 SubmitResult RaftNode::submit(const storage::KvCommand &command,
                               std::chrono::milliseconds timeout) {
+  if (!storage::isValidKvOperation(command.operation))
+    throw std::invalid_argument("invalid KV operation");
   if (command.operation == storage::KvOperation::NoOp)
     throw std::invalid_argument("clients cannot submit Raft no-op commands");
   if (command.clientId.empty() || command.requestId == 0)
@@ -207,7 +214,7 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
   const bool grouped = core_.usesAsyncStorage();
-  auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   std::optional<LogPosition> position;
   if (grouped) {
     const auto term = core_.leaderTerm();
@@ -218,12 +225,15 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
       return {ClientStatus::Timeout, id_, std::nullopt};
   } else {
     std::lock_guard<std::mutex> applyLock(applyMutex_);
+    if (std::chrono::steady_clock::now() >= deadline)
+      return {core_.leaderTerm() ? ClientStatus::Timeout
+                                : ClientStatus::NotLeader,
+              core_.leaderId(), std::nullopt};
     position = core_.append(command);
     if (position) {
       std::lock_guard<std::mutex> resultLock(resultMutex_);
       pendingResults_.try_emplace({position->index, position->term});
     }
-    deadline = std::chrono::steady_clock::now() + timeout;
   }
   if (!position)
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
@@ -331,31 +341,29 @@ void RaftNode::runWriteGroups() {
       }
 
       const Term term = core_.currentTerm();
-      {
-        std::lock_guard<std::mutex> appendLock(appendMutex_);
-        const auto now = std::chrono::steady_clock::now();
-        const auto rejected = std::erase_if(batch, [&](const auto &request) {
-          if (running_.load() && request->term == term &&
-              request->deadline > now)
-            return false;
-          request->ready = true;
-          return true;
-        });
-        if (rejected)
-          appendCompleted_.notify_all();
-      }
-      if (batch.empty())
-        continue;
-
-      for (auto &request : batch)
-        commands.push_back(std::move(request->command));
-      const auto first =
-          core_.appendBatch(commands, term, [&](LogPosition position) {
-            publishAppends(batch, position);
-          });
+      const auto first = core_.appendPreparedBatch(
+          term,
+          [&]() -> std::span<storage::KvCommand> {
+            // Recheck expiry after earlier persistent work has finished.
+            std::lock_guard<std::mutex> appendLock(appendMutex_);
+            const auto now = std::chrono::steady_clock::now();
+            const auto rejected = std::erase_if(batch, [&](const auto &request) {
+              if (running_.load() && request->term == term &&
+                  request->deadline > now)
+                return false;
+              request->ready = true;
+              return true;
+            });
+            if (rejected)
+              appendCompleted_.notify_all();
+            for (auto &request : batch)
+              commands.push_back(std::move(request->command));
+            return commands;
+          },
+          [&](LogPosition position) { publishAppends(batch, position); });
       if (first)
         requestReplication();
-      else
+      else if (!batch.empty())
         publishAppends(batch, std::nullopt);
     }
   } catch (const std::exception &error) {
@@ -501,12 +509,15 @@ void RaftNode::recordWorkerFailure(std::string message) {
 
 void RaftNode::runElection() {
   {
-    std::lock_guard<std::mutex> lock(replicationMutex_);
+    std::lock_guard<std::mutex> electionLock(electionMutex_);
     // A heartbeat may have refreshed the deadline after the timer fired.
     auto request = core_.tryStartElection([this] {
       return running_.load() && nowMillis() >= electionDeadlineMillis_.load();
     });
     if (!request)
+      return;
+    std::lock_guard<std::mutex> lock(replicationMutex_);
+    if (!running_.load())
       return;
     resetElectionDeadline();
     pendingElection_ = std::move(request);
@@ -543,17 +554,28 @@ void RaftNode::runVoting(NodeId peer) {
       if (!response)
         continue;
 
+      if (!running_.load())
+        return;
+      if (response->term > core_.currentTerm()) {
+        resetElectionDeadline();
+        // Observe the newer term without waiting for a local election.
+        core_.recordVote(peer, *response, request.term);
+        continue;
+      }
+
+      std::lock_guard<std::mutex> electionLock(electionMutex_);
+      if (!running_.load())
+        return;
+      if (!core_.recordVote(peer, *response, request.term))
+        continue;
       std::lock_guard<std::mutex> lock(replicationMutex_);
       if (!running_.load())
         return;
-      if (response->term > core_.currentTerm())
-        resetElectionDeadline();
-      if (core_.recordVote(peer, *response, request.term) && pendingElection_ &&
-          pendingElection_->term == request.term) {
-        pendingElection_.reset();
-        ++replicationGeneration_;
-        replicationChanged_.notify_all();
-      }
+      if (!pendingElection_ || pendingElection_->term != request.term)
+        continue;
+      pendingElection_.reset();
+      ++replicationGeneration_;
+      replicationChanged_.notify_all();
     }
   } catch (const std::exception &error) {
     recordWorkerFailure(error.what());
@@ -629,7 +651,7 @@ void RaftNode::replicatePeer(PeerWorker &peer) {
     const bool commitAdvanced =
         core_.recordAppendEntriesResponse(peer.id, *request, *response,
                                           asyncStorage);
-    if (response->success && response->term == term) {
+    if (response->term == term && response->acknowledges(*request)) {
       bool notifyReaders = commitAdvanced && !asyncStorage;
       {
         std::lock_guard<std::mutex> lock(replicationMutex_);

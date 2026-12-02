@@ -3,9 +3,8 @@
 #include "raft/FileRaftStorage.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftCore.h"
+#include "raft_test_support.h"
 
-#include <chrono>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -15,10 +14,12 @@
 using cppcache::raft::AppendEntriesRequest;
 using cppcache::raft::FileRaftStorage;
 using cppcache::raft::LogEntry;
+using cppcache::raft::LogIndex;
 using cppcache::raft::MemoryRaftStorage;
 using cppcache::raft::PersistedRaftState;
 using cppcache::raft::RaftCore;
 using cppcache::raft::Role;
+using cppcache::raft::Term;
 using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
 
@@ -82,6 +83,26 @@ TEST_CASE("Raft grants at most one vote per term", "[raft][election]") {
 
   REQUIRE(firstVote.voteGranted);
   REQUIRE_FALSE(secondVote.voteGranted);
+}
+
+TEST_CASE("Raft ignores replies from outside the configured membership",
+          "[raft][election][regression]") {
+  RaftCore node(1, {2, 3}, std::make_shared<MemoryRaftStorage>());
+  const auto election = node.startElection();
+  const auto term = election.term;
+  CHECK_FALSE(node.recordVote(9, {term, true}, term));
+  REQUIRE(node.role() == Role::Candidate);
+  CHECK_FALSE(node.recordVote(9, {term + 1, false}, term));
+  CHECK(node.currentTerm() == term);
+  REQUIRE(node.recordVote(2, {term, true}, term));
+
+  const auto append = node.makeAppendEntries(2);
+  REQUIRE(append);
+  CHECK_FALSE(node.recordAppendEntriesResponse(9, *append, {term + 1, false}));
+  node.recordInstallSnapshotResponse(9, {term, 1, 0, 0, ""},
+                                     {term + 1, false});
+  CHECK(node.currentTerm() == term);
+  CHECK(node.role() == Role::Leader);
 }
 
 TEST_CASE("Raft commits an entry only after majority replication",
@@ -151,6 +172,44 @@ TEST_CASE("Raft advances commit to the current-term majority match",
   REQUIRE(leader.commitIndex() == 3);
   REQUIRE(acknowledge(4, 4));
   REQUIRE(leader.commitIndex() == 4);
+}
+
+TEST_CASE("Raft rejects inconsistent acknowledgements and bounds retry hints",
+          "[raft][replication][regression]") {
+  RaftCore leader(1, {2, 3}, std::make_shared<MemoryRaftStorage>());
+  RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
+  elect(leader, follower, 2);
+  const auto heartbeat = leader.makeAppendEntries(2);
+  REQUIRE(heartbeat);
+  REQUIRE(heartbeat->previousLogIndex == 1);
+  REQUIRE(heartbeat->entries.empty());
+  REQUIRE(leader.append(command("unsent")));
+  const auto term = leader.currentTerm();
+
+  CHECK_FALSE(leader.recordAppendEntriesResponse(
+      2, *heartbeat, {term, true, 2, 3}));
+  CHECK_FALSE(leader.recordAppendEntriesResponse(
+      2, *heartbeat, {term, true, 0, 1}));
+  CHECK(leader.commitIndex() == 0);
+  REQUIRE(leader.recordAppendEntriesResponse(
+      2, *heartbeat, {term, true, 1, 2}));
+
+  const auto append = leader.makeAppendEntries(2);
+  REQUIRE(append);
+  CHECK_FALSE(leader.recordAppendEntriesResponse(2, *append,
+                                                 {term, false, 0, 0}));
+  const auto retry = leader.makeAppendEntries(2);
+  REQUIRE(retry);
+  CHECK(retry->previousLogIndex == 1);
+
+  CHECK_FALSE(leader.recordAppendEntriesResponse(
+      2, *retry, {term, false, 0, std::numeric_limits<LogIndex>::max()}));
+  REQUIRE(leader.append(command("later", 2)));
+  const auto bounded = leader.makeAppendEntries(2);
+  REQUIRE(bounded);
+  CHECK(bounded->previousLogIndex == 2);
+  REQUIRE(bounded->entries.size() == 1);
+  CHECK(bounded->entries.front().command.value == "later");
 }
 
 TEST_CASE("Raft ignores replication hints from a previous leadership term",
@@ -315,34 +374,103 @@ TEST_CASE("Raft repairs a conflicting follower suffix", "[raft][replication]") {
   REQUIRE(follower.currentTerm() == 2);
 }
 
+TEST_CASE("Raft rejects a conflicting committed log entry",
+          "[raft][replication][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  REQUIRE(follower.handleAppendEntries({1, 1, 0, 0, {{1, command("old")}}, 1})
+              .success);
+
+  const auto response =
+      follower.handleAppendEntries({2, 3, 0, 0, {{2, command("new")}}, 1});
+  CHECK_FALSE(response.success);
+  CHECK(response.term == 2);
+  CHECK(follower.commitIndex() == 1);
+  const auto persisted = storage->load();
+  REQUIRE(persisted.log.size() == 1);
+  CHECK(persisted.log.front().command.value == "old");
+}
+
 TEST_CASE("Raft rejects an append batch whose next index would overflow",
           "[raft][replication][boundary]") {
-  using cppcache::raft::LogIndex;
   constexpr auto maxIndex = std::numeric_limits<LogIndex>::max();
-  for (const auto snapshotIndex : {maxIndex - 1, maxIndex}) {
-    auto storage = std::make_shared<MemoryRaftStorage>();
-    PersistedRaftState saved;
-    saved.currentTerm = 1;
-    saved.snapshotIndex = snapshotIndex;
-    saved.snapshotTerm = 1;
-    saved.commitIndex = snapshotIndex;
+  constexpr auto snapshotIndex = maxIndex - 1;
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  PersistedRaftState saved;
+  saved.currentTerm = 1;
+  saved.snapshotIndex = snapshotIndex;
+  saved.snapshotTerm = 1;
+  saved.commitIndex = snapshotIndex;
+  storage->save(saved);
+  RaftCore follower(2, {1}, storage);
+
+  const auto heartbeat =
+      follower.handleAppendEntries({1, 1, snapshotIndex, 1, {}, snapshotIndex});
+  REQUIRE(heartbeat.success);
+  CHECK(heartbeat.nextIndexHint == maxIndex);
+
+  const AppendEntriesRequest overflow{
+      2, 1, snapshotIndex, 1, {{2, command("overflow")}}, snapshotIndex};
+  REQUIRE_THROWS_AS(follower.handleAppendEntries(overflow),
+                    std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      follower.handleAppendEntries({2, 1, maxIndex, 1, {}, snapshotIndex}),
+      std::invalid_argument);
+  CHECK(follower.currentTerm() == 1);
+  CHECK(follower.lastLogIndex() == snapshotIndex);
+  CHECK(storage->load().log.empty());
+}
+
+TEST_CASE("Raft rejects impossible restored log progress",
+          "[raft][persistence][boundary]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  PersistedRaftState saved;
+  SECTION("the snapshot uses the reserved next index") {
+    saved.snapshotIndex = std::numeric_limits<LogIndex>::max();
+    saved.commitIndex = saved.snapshotIndex;
+  }
+  SECTION("the log uses the reserved next index") {
+    saved.snapshotIndex = std::numeric_limits<LogIndex>::max() - 1;
+    saved.commitIndex = saved.snapshotIndex;
+    saved.log.push_back({1, command("overflow")});
+  }
+  SECTION("commit precedes the snapshot") { saved.snapshotIndex = 1; }
+  SECTION("commit follows the last entry") { saved.commitIndex = 1; }
+  storage->save(saved);
+  REQUIRE_THROWS_AS(RaftCore(1, {}, storage), std::invalid_argument);
+}
+
+TEST_CASE("Raft refuses to wrap an exhausted term or log index",
+          "[raft][election][replication][boundary]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  PersistedRaftState saved;
+  SECTION("the term cannot advance") {
+    saved.currentTerm = std::numeric_limits<Term>::max();
     storage->save(saved);
-    RaftCore follower(2, {1}, storage);
-
-    if (snapshotIndex == maxIndex - 1) {
-      const auto heartbeat = follower.handleAppendEntries(
-          {1, 1, snapshotIndex, 1, {}, snapshotIndex});
-      REQUIRE(heartbeat.success);
-      CHECK(heartbeat.nextIndexHint == maxIndex);
-    }
-
-    const AppendEntriesRequest overflow{
-        2, 1, snapshotIndex, 1, {{2, command("overflow")}}, snapshotIndex};
-    REQUIRE_THROWS_AS(follower.handleAppendEntries(overflow),
-                      std::invalid_argument);
-    CHECK(follower.currentTerm() == 1);
-    CHECK(follower.lastLogIndex() == snapshotIndex);
+    RaftCore node(1, {}, storage);
+    REQUIRE_THROWS_AS(node.startElection(), std::overflow_error);
+    CHECK(node.currentTerm() == saved.currentTerm);
     CHECK(storage->load().log.empty());
+  }
+  SECTION("an election needs room for a no-op") {
+    saved.snapshotIndex = std::numeric_limits<LogIndex>::max() - 1;
+    saved.commitIndex = saved.snapshotIndex;
+    storage->save(saved);
+    RaftCore node(1, {}, storage);
+    REQUIRE_THROWS_AS(node.startElection(), std::overflow_error);
+    CHECK(node.currentTerm() == saved.currentTerm);
+    CHECK(storage->load().log.empty());
+  }
+  SECTION("an append needs room before the reserved next index") {
+    saved.snapshotIndex = std::numeric_limits<LogIndex>::max() - 2;
+    saved.commitIndex = saved.snapshotIndex;
+    storage->save(saved);
+    RaftCore node(1, {}, storage);
+    node.startElection();
+    REQUIRE(node.role() == Role::Leader);
+    REQUIRE_THROWS_AS(node.append(command("overflow")), std::overflow_error);
+    CHECK(node.lastLogIndex() == saved.snapshotIndex + 1);
+    CHECK(storage->load().log.size() == 1);
   }
 }
 
@@ -419,14 +547,39 @@ TEST_CASE("Raft compacts and installs snapshots", "[raft][snapshot]") {
   REQUIRE(target.snapshot() == "snapshot-data");
 }
 
+TEST_CASE("Raft rejects snapshots that conflict with committed progress",
+          "[raft][snapshot][boundary][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  REQUIRE(follower.handleAppendEntries({1, 1, 0, 0, {{1, command("old")}}, 1})
+              .success);
+  SECTION("the conflicting index is in the committed log") {}
+  SECTION("the conflicting index is the existing snapshot boundary") {
+    REQUIRE(follower.takeCommitted().size() == 1);
+    follower.compact(1, "old snapshot");
+  }
+  const auto before = storage->load();
+  const auto overflow = follower.handleInstallSnapshot(
+      {2, 3, std::numeric_limits<LogIndex>::max(), 2, "bad"});
+  CHECK_FALSE(overflow.success);
+  CHECK(overflow.term == 1);
+  CHECK(follower.currentTerm() == 1);
+  const auto rejected = follower.handleInstallSnapshot({2, 3, 1, 2, "bad"});
+  CHECK_FALSE(rejected.success);
+  CHECK(rejected.term == 2);
+  const auto after = storage->load();
+  CHECK(after.commitIndex == before.commitIndex);
+  CHECK(after.snapshotIndex == before.snapshotIndex);
+  CHECK(after.snapshot == before.snapshot);
+  REQUIRE(after.log.size() == before.log.size());
+  if (!after.log.empty())
+    CHECK(after.log.front().command.value == "old");
+}
+
 TEST_CASE("file Raft storage round-trips durable state",
           "[raft][persistence]") {
-  const auto suffix =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto path = std::filesystem::temp_directory_path() /
-                    ("cpp-cache-raft-" + std::to_string(suffix) + ".bin");
-
-  FileRaftStorage storage(path);
+  const raft_test::TemporaryRaftStateFile stateFile("cpp-cache-raft-");
+  FileRaftStorage storage(stateFile.path);
   PersistedRaftState expected;
   expected.currentTerm = 4;
   expected.votedFor = 2;
@@ -437,7 +590,7 @@ TEST_CASE("file Raft storage round-trips durable state",
   expected.log.push_back({4, command("value", 9)});
   storage.save(expected);
 
-  std::ifstream rawState(path, std::ios::binary);
+  std::ifstream rawState(stateFile.path, std::ios::binary);
   std::string headerAndTerm(16, '\0');
   rawState.read(headerAndTerm.data(),
                 static_cast<std::streamsize>(headerAndTerm.size()));
@@ -455,18 +608,12 @@ TEST_CASE("file Raft storage round-trips durable state",
   REQUIRE(actual.log.front().term == 4);
   REQUIRE(actual.log.front().command.value == "value");
   REQUIRE(actual.log.front().command.requestId == 9);
-
-  std::filesystem::remove(path);
 }
 
 TEST_CASE("file Raft storage rejects state it cannot load back",
           "[raft][persistence]") {
-  const auto suffix =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto path = std::filesystem::temp_directory_path() /
-                    ("cpp-cache-raft-limit-" + std::to_string(suffix) + ".bin");
-
-  FileRaftStorage storage(path);
+  const raft_test::TemporaryRaftStateFile stateFile("cpp-cache-raft-limit-");
+  FileRaftStorage storage(stateFile.path);
   PersistedRaftState valid;
   valid.currentTerm = 7;
   storage.save(valid);
@@ -486,8 +633,6 @@ TEST_CASE("file Raft storage rejects state it cannot load back",
     REQUIRE_THROWS_AS(storage.save(invalid), std::runtime_error);
     REQUIRE(storage.load().currentTerm == 7);
   }
-
-  std::filesystem::remove(path);
 }
 
 TEST_CASE("Raft replays committed entries after restart",

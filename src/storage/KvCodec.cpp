@@ -89,11 +89,11 @@ void writeCommand(Writer &writer, const KvCommand &command) {
 }
 
 KvCommand readCommand(Reader &reader) {
-  const auto operation = reader.number<std::uint8_t>();
-  if (operation > static_cast<std::uint8_t>(KvOperation::NoOp))
+  const auto operation = static_cast<KvOperation>(reader.number<std::uint8_t>());
+  if (!isValidKvOperation(operation))
     throw std::runtime_error("invalid KV operation");
-  return {static_cast<KvOperation>(operation), reader.string(), reader.string(),
-          reader.string(), reader.number<std::uint64_t>()};
+  return {operation, reader.string(), reader.string(), reader.string(),
+          reader.number<std::uint64_t>()};
 }
 
 template <typename Map, typename EntrySize>
@@ -113,6 +113,8 @@ auto sortedEntriesAndSize(const Map &map, EntrySize entrySize) {
 } // namespace
 
 std::string encodeCommand(const KvCommand &command) {
+  if (!isValidKvOperation(command.operation))
+    throw std::invalid_argument("invalid KV operation");
   Writer writer;
   writeCommand(writer, command);
   return writer.finish();

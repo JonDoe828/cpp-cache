@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@ using cppcache::raft::NodeId;
 using cppcache::raft::RaftCore;
 using cppcache::raft::RaftNode;
 using cppcache::raft::RaftNodeOptions;
+using cppcache::raft::Role;
 using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvOperation;
 using cppcache::storage::KvStateMachine;
@@ -44,6 +46,7 @@ namespace {
 
 class FailingStorage final : public cppcache::raft::IRaftStorage {
 public:
+  bool requiresBackgroundWriter() const noexcept override { return false; }
   cppcache::raft::PersistedRaftState load() const override { return {}; }
   void save(const cppcache::raft::PersistedRaftState &) override {
     throw std::runtime_error("injected persistence failure");
@@ -173,6 +176,8 @@ public:
       : delayVoteReply_(delayVoteReply) {}
 
   std::atomic<int> heartbeats{0};
+  std::atomic<bool> dropAppends{false};
+  std::atomic<int> droppedAppends{0};
 
   std::optional<cppcache::raft::RequestVoteResponse>
   requestVote(NodeId target,
@@ -186,7 +191,8 @@ public:
           return std::nullopt;
         returningReply_ = true;
         voteChanged_.notify_all();
-        return cppcache::raft::RequestVoteResponse{request.term, true};
+        return cppcache::raft::RequestVoteResponse{
+            delayedReplyTerm_.value_or(request.term), !delayedReplyTerm_};
       }
       // Peer 2 supplies the winning vote only after peer 3 has a vote pending.
       if (!voteChanged_.wait_for(lock, 5s, [&] {
@@ -203,6 +209,10 @@ public:
                 const cppcache::raft::AppendEntriesRequest &request) override {
     if (target != 2)
       return std::nullopt;
+    if (dropAppends.load()) {
+      ++droppedAppends;
+      return std::nullopt;
+    }
     const auto reply = follower_.handleAppendEntries(request);
     if (reply.success && request.entries.empty())
       ++heartbeats;
@@ -216,9 +226,11 @@ public:
 
   LogIndex commitIndex() const { return follower_.commitIndex(); }
 
-  void releaseDelayedVote() {
+  void releaseDelayedVote(
+      std::optional<cppcache::raft::Term> replyTerm = std::nullopt) {
     {
       std::lock_guard<std::mutex> lock(voteMutex_);
+      delayedReplyTerm_ = replyTerm;
       releaseVote_ = true;
     }
     voteChanged_.notify_all();
@@ -236,8 +248,18 @@ private:
   std::mutex voteMutex_;
   std::condition_variable voteChanged_;
   std::optional<cppcache::raft::Term> pendingVoteTerm_;
+  std::optional<cppcache::raft::Term> delayedReplyTerm_;
   bool releaseVote_{false};
   bool returningReply_{false};
+};
+
+struct ResumeStorageAndVote {
+  PausedStorage &storage;
+  ObservedFollowerTransport &transport;
+  ~ResumeStorageAndVote() {
+    storage.release();
+    transport.releaseDelayedVote();
+  }
 };
 
 struct ResumeGroupSaves {
@@ -252,18 +274,124 @@ struct ResumeApply {
 
 } // namespace
 
+TEST_CASE("File Raft storage creates nested directories and preserves valid state",
+          "[raft][persistence][regression]") {
+  const raft_test::TemporaryRaftStateFile temporary("cpp-cache-raft-nested-");
+  struct RemoveTree {
+    const std::filesystem::path &root;
+    ~RemoveTree() {
+      std::error_code error;
+      std::filesystem::remove_all(root, error);
+    }
+  } cleanup{temporary.path};
+  const auto path = temporary.path / "nested" / "state";
+  cppcache::raft::FileRaftStorage storage(path);
+  cppcache::raft::PersistedRaftState state;
+  state.currentTerm = 2;
+  storage.save(state);
+  CHECK(cppcache::raft::FileRaftStorage(path).load().currentTerm == 2);
+
+  state.commitIndex = 1;
+  REQUIRE_THROWS(storage.save(state));
+  CHECK(storage.load().currentTerm == 2);
+  CHECK(storage.load().commitIndex == 0);
+}
+
+TEST_CASE("File Raft storage rejects invalid flags, sizes, and trailing bytes",
+          "[raft][persistence][regression]") {
+  const raft_test::TemporaryRaftStateFile temporary("cpp-cache-raft-format-");
+  cppcache::raft::FileRaftStorage storage(temporary.path);
+  cppcache::raft::PersistedRaftState state;
+  state.currentTerm = 1;
+
+  SECTION("invalid vote marker") {
+    state.votedFor = 1;
+    storage.save(state);
+    std::fstream file(temporary.path, std::ios::in | std::ios::out |
+                                         std::ios::binary);
+    file.seekp(16); // Magic and current term precede the flag.
+    file.put(2);
+    REQUIRE(file.good());
+  }
+  SECTION("unread trailing byte") {
+    storage.save(state);
+    std::ofstream file(temporary.path, std::ios::app | std::ios::binary);
+    file.put(1);
+    REQUIRE(file.good());
+  }
+  SECTION("entries promised beyond the remaining file") {
+    storage.save(state);
+    std::fstream file(temporary.path, std::ios::in | std::ios::out |
+                                         std::ios::binary);
+    file.seekp(49); // Entry count of the empty state image.
+    file.write("\0\0\0\0\0\x0f\x42\x40", 8);
+    REQUIRE(file.good());
+  }
+  REQUIRE_THROWS(storage.load());
+}
+
+TEST_CASE("Raft rejects a restarted KV snapshot with missing payload",
+          "[raft][snapshot][persistence][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  cppcache::raft::PersistedRaftState state;
+  state.currentTerm = 1;
+  state.snapshotIndex = 1;
+  state.snapshotTerm = 1;
+  state.commitIndex = 1;
+  storage->save(state);
+  REQUIRE_THROWS_AS(RaftNode(1, {}, storage, makeInMemoryStateMachine()),
+                    std::runtime_error);
+}
+
+TEST_CASE("Raft validates snapshots before changing durable progress",
+          "[raft][snapshot][regression]") {
+  const raft_test::TemporaryRaftStateFile stateFile("cpp-cache-raft-invalid-");
+  auto storage =
+      std::make_shared<cppcache::raft::FileRaftStorage>(stateFile.path);
+  cppcache::storage::KvSnapshot snapshot;
+  snapshot.entries.emplace("key", "invalid");
+  SECTION("too many client records") {
+    for (std::size_t client = 1;
+         client <= KvStateMachine::kMaxTrackedClients + 1; ++client) {
+      snapshot.clients.emplace(
+          "client-" + std::to_string(client),
+          cppcache::storage::ClientRequestRecord{1, client});
+    }
+    snapshot.lastApplySequence = snapshot.clients.size();
+  }
+  SECTION("a client sequence exceeds the snapshot sequence") {
+    snapshot.clients.emplace("writer",
+                             cppcache::storage::ClientRequestRecord{9, 5});
+    snapshot.lastApplySequence = 1;
+  }
+  const auto encoded = cppcache::storage::encodeSnapshot(snapshot);
+  {
+    RaftNode node(1, {2}, storage, makeInMemoryStateMachine());
+    REQUIRE(node.handleAppendEntries({1, 2, 0, 0, {{1, put("before", 1)}}, 1})
+                .success);
+    REQUIRE_THROWS(node.handleInstallSnapshot({2, 2, 5, 2, encoded}));
+    CHECK(node.currentTerm() == 1);
+    CHECK(node.localRead("key") == "before");
+
+    const auto persisted = storage->load();
+    CHECK(persisted.currentTerm == 1);
+    CHECK(persisted.snapshotIndex == 0);
+    CHECK(persisted.commitIndex == 1);
+    REQUIRE(persisted.log.size() == 1);
+    CHECK(persisted.log.front().command.value == "before");
+  }
+
+  RaftNode restarted(1, {2}, storage, makeInMemoryStateMachine());
+  CHECK(restarted.localRead("key") == "before");
+  REQUIRE(restarted.handleAppendEntries({2, 2, 1, 1, {{2, put("after", 2)}}, 2})
+              .success);
+  CHECK(restarted.localRead("key") == "after");
+}
+
 TEST_CASE("Raft replays a committed log that cannot fit in a snapshot",
           "[raft][snapshot][persistence][regression]") {
-  const auto suffix =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  struct TemporaryStateFile {
-    std::filesystem::path path;
-    ~TemporaryStateFile() {
-      std::error_code error;
-      std::filesystem::remove(path, error);
-    }
-  } stateFile{std::filesystem::temp_directory_path() /
-              ("cpp-cache-raft-large-replay-" + std::to_string(suffix))};
+  const raft_test::TemporaryRaftStateFile stateFile(
+      "cpp-cache-raft-large-replay-");
   auto storage =
       std::make_shared<cppcache::raft::FileRaftStorage>(stateFile.path);
   const auto valueBytes = cppcache::raft::kMaxSnapshotBytes / 2;
@@ -325,16 +453,17 @@ TEST_CASE("Raft worker reports failures and can be restarted safely",
   node->setTransport(std::make_shared<InProcessTransport>());
 
   node->start();
-  REQUIRE(waitUntil([&] { return node->workerFailure().has_value(); }, 500ms));
-  REQUIRE(*node->workerFailure() == "injected persistence failure");
+  const auto failure = waitUntil([&] { return node->workerFailure(); }, 500ms);
+  REQUIRE(failure == "injected persistence failure");
 
   node->start();
-  REQUIRE(waitUntil([&] { return node->workerFailure().has_value(); }, 500ms));
+  // The restarted worker must report that the core halted on the failed save.
+  const auto restartFailure =
+      waitUntil([&] { return node->workerFailure(); }, 500ms);
+  REQUIRE(restartFailure == "raft node halted after a failure; restart the node");
 
-  std::thread firstStop([&] { node->stop(); });
-  std::thread secondStop([&] { node->stop(); });
-  firstStop.join();
-  secondStop.join();
+  std::jthread firstStop([&] { node->stop(); });
+  std::jthread secondStop([&] { node->stop(); });
 }
 
 TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
@@ -367,14 +496,7 @@ TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
                                     : std::vector<NodeId>{2};
   RaftNode leader(1, peers, storage, makeInMemoryStateMachine(), options);
   std::future<cppcache::raft::SubmitResult> submission;
-  struct ReleaseGates {
-    PausedStorage &storage;
-    ObservedFollowerTransport &transport;
-    ~ReleaseGates() {
-      storage.release();
-      transport.releaseDelayedVote();
-    }
-  } release{*storage, *transport};
+  ResumeStorageAndVote release{*storage, *transport};
   leader.setTransport(transport);
   leader.start();
   REQUIRE(waitUntil([&] {
@@ -414,6 +536,75 @@ TEST_CASE("Raft sends heartbeats while a write waits for durable storage",
   CHECK(leader.localRead("key") == "value");
 }
 
+TEST_CASE("Raft makes the election no-op durable before publishing leadership",
+          "[raft][cluster][election][persistence][regression]") {
+  auto storage = std::make_shared<GroupCommitStorage>();
+  auto transport = std::make_shared<ObservedFollowerTransport>(false);
+  const RaftNodeOptions options{100ms, 20ms, 5ms, 0};
+  RaftNode leader(1, {2}, storage, makeInMemoryStateMachine(), options);
+  std::future<cppcache::raft::ReadResult> read;
+  ResumeGroupSaves release{*storage};
+  // The self-vote has an empty log. Pause the first save that adds an entry.
+  storage->pausePast(0);
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(storage->waitForSavePast(0) == 1);
+
+  CHECK(leader.role() == Role::Candidate);
+  CHECK_FALSE(leader.leaderId());
+  read = std::async(std::launch::async, [&] { return leader.read("key", 50ms); });
+  REQUIRE(read.wait_for(500ms) == std::future_status::ready);
+  CHECK(read.get().status == ClientStatus::NotLeader);
+  CHECK(storage->load().log.empty());
+
+  storage->pausePast(std::nullopt);
+  REQUIRE(waitUntil([&] { return leader.commitIndex() == 1; }));
+  CHECK(leader.role() == Role::Leader);
+  CHECK(leader.leaderId() == 1);
+  CHECK(leader.read("key", 1s).status == ClientStatus::Committed);
+}
+
+TEST_CASE("Raft cancels a pending read on a newer vote term while disk is busy",
+          "[raft][cluster][election][persistence][regression]") {
+  const auto storage = std::make_shared<PausedStorage>();
+  const auto transport = std::make_shared<ObservedFollowerTransport>(true);
+  const RaftNodeOptions options{100ms, 10s, 5ms, 0};
+  RaftNode leader(1, {2, 3}, storage, makeInMemoryStateMachine(), options);
+  std::future<cppcache::raft::SubmitResult> submission;
+  std::future<cppcache::raft::ReadResult> read;
+  ResumeStorageAndVote release{*storage, *transport};
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(waitUntil([&] { return storage->load().commitIndex == 1; }));
+  REQUIRE(leader.read("key", 1s).status == ClientStatus::Committed);
+  const auto electedTerm = leader.currentTerm();
+
+  storage->pauseAt(PausedStorage::Stage::Append);
+  submission = std::async(std::launch::async,
+                          [&] { return leader.submit(put("value", 1), 3s); });
+  REQUIRE(storage->waitForPause(1s));
+
+  transport->dropAppends.store(true);
+  read = std::async(std::launch::async, [&] { return leader.read("key", 2s); });
+  // A pending or in-flight heartbeat can account for the first drops.
+  // Further rounds come from the read, since the write is still on disk.
+  REQUIRE(waitUntil([&] { return transport->droppedAppends >= 4; }, 1s));
+
+  const auto higherTerm = electedTerm + 1;
+  transport->releaseDelayedVote(higherTerm);
+  REQUIRE(waitUntil([&] { return leader.role() == Role::Follower; }, 1s));
+  CHECK(leader.currentTerm() == electedTerm);
+  REQUIRE(read.wait_for(500ms) == std::future_status::ready);
+  CHECK(read.get().status == ClientStatus::NotLeader);
+  const auto persisted = storage->load();
+  CHECK(persisted.currentTerm == electedTerm);
+  CHECK(persisted.log.size() == 1);
+
+  storage->release();
+  REQUIRE(waitUntil([&] { return storage->load().currentTerm >= higherTerm; }));
+  CHECK(submission.get().status != ClientStatus::Committed);
+}
+
 TEST_CASE("Raft rechecks the election deadline at storage admission",
           "[raft][election][persistence][regression]") {
   const auto storage = std::make_shared<PausedStorage>();
@@ -440,6 +631,58 @@ TEST_CASE("Raft rechecks the election deadline at storage admission",
   REQUIRE(append.get().success);
   CHECK_FALSE(follower.tryStartElection([] { return false; }));
   CHECK(follower.currentTerm() == 1);
+}
+
+TEST_CASE("Raft skips expired writes waiting behind an earlier save",
+          "[raft][cluster][persistence][regression]") {
+  auto storage = std::make_shared<PausedStorage>();
+  auto transport = std::make_shared<ObservedFollowerTransport>(false);
+  const RaftNodeOptions options{100ms, 20ms, 5ms, 0};
+  RaftNode leader(1, {2}, storage, makeInMemoryStateMachine(), options);
+  std::future<cppcache::raft::SubmitResult> first;
+  ResumeStorageAndVote release{*storage, *transport};
+  leader.setTransport(transport);
+  leader.start();
+  REQUIRE(waitUntil([&] { return leader.commitIndex() == 1; }));
+
+  storage->pauseAt(PausedStorage::Stage::Commit);
+  first = std::async(std::launch::async,
+                     [&] { return leader.submit(put("before", 1), 3s); });
+  REQUIRE(storage->waitForPause(1s));
+  CHECK(leader.submit(put("expired", 2), 150ms).status == ClientStatus::Timeout);
+  CHECK(storage->load().commitIndex == 1);
+
+  storage->release();
+  REQUIRE(first.get().status == ClientStatus::Committed);
+  REQUIRE(leader.submit(put("after", 3), 2s).status == ClientStatus::Committed);
+  CHECK(leader.localRead("key") == "after");
+  CHECK(storage->load().log.size() == 3); // The no-op and two live writes.
+}
+
+TEST_CASE("Raft rejects invalid and already expired native writes before append",
+          "[raft][cluster][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  const RaftNodeOptions options{20ms, 10ms, 2ms, 0};
+  RaftNode leader(1, {}, storage, makeInMemoryStateMachine(), options);
+  leader.setTransport(std::make_shared<InProcessTransport>());
+  leader.start();
+  REQUIRE(waitUntil([&] { return leader.commitIndex() == 1; }));
+
+  auto command = put("value", 1);
+  SECTION("unknown KV operation") {
+    auto invalid = command;
+    invalid.operation = static_cast<KvOperation>(256);
+    REQUIRE_THROWS_AS(leader.submit(invalid, 1s), std::invalid_argument);
+  }
+  SECTION("zero remaining time") {
+    CHECK(leader.submit(command, 0ms).status == ClientStatus::Timeout);
+  }
+  CHECK(storage->load().log.size() == 1);
+  CHECK_FALSE(leader.localRead("key"));
+  const auto accepted = leader.submit(command, 1s);
+  REQUIRE(accepted.status == ClientStatus::Committed);
+  REQUIRE(accepted.result);
+  CHECK(accepted.result->applied);
 }
 
 TEST_CASE("Raft follower acknowledges durable replication before applying",

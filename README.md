@@ -8,10 +8,14 @@ A thread-safe cache library and replicated key-value service based on Raft.
   O(1) operations using hash map + doubly-linked list.
 
 - **LFU (Least Frequently Used)**  
-  O(1) average complexity via frequency buckets and constant-time promotion.
+  Ordinary reads and inserts take O(1) average time using buckets for occupied
+  frequencies. Aging sorts occupied frequencies and rebuilds the buckets with
+  halved frequencies.
 
 - **ARC (Adaptive Replacement Cache)**  
-  Adaptive recency/frequency balancing with bounded resident and ghost lists.
+  T1 tracks recently seen entries and T2 tracks entries seen repeatedly. Both
+  resident lists use LRU order. The key-only ghost lists B1 and B2 adjust the
+  target split between T1 and T2.
 
 ## Highlights
 
@@ -51,9 +55,10 @@ owned by an `IKvStore` implementation and is never removed by cache eviction.
 
 ![cpp_cache_node module layers](docs/architecture-sketch-en-2-layers.drawio.png)
 
-The diagrams are draw.io files: [English](docs/architecture-sketch-en.drawio)
-and [Chinese](docs/architecture.drawio). The PNG files embed the diagram, so
-draw.io can also open them for editing.
+The architecture diagrams are available in [English](docs/architecture-sketch-en.drawio)
+and [Chinese](docs/architecture.drawio). The [write sequence](docs/raft-write-sequence.drawio.png)
+shows how the next batch's disk write can overlap the previous batch's apply
+and reply. The PNGs include editable draw.io data.
 
 The call path with separate client and Raft peer endpoints:
 
@@ -101,12 +106,19 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
 ## Known Boundaries
 
 - Cluster membership is static; online membership changes are not supported.
+  Each configured node ID must name a distinct Raft peer. Endpoint validation
+  checks exact host and port pairs. Use one node ID per listener, including
+  when several hostnames resolve to it.
 - The TCP protocol has no authentication or encryption and should only be bound
   to trusted interfaces.
 - All nodes replicate one complete key space; the service does not shard data
   across multiple Raft groups.
-- Request deduplication tracks the 4096 most recently applied clients. Requests
-  from an evicted client are no longer guaranteed to be recognized as retries.
+- Request deduplication tracks the highest applied request ID for each of the
+  4096 most recently applied clients. Retry with the same client and request
+  IDs. Keep one unresolved write per client ID when every write must execute,
+  since a lower request ID is skipped after a higher one is applied. A
+  duplicate response reports the key's current value. Evicting a client's
+  record ends its deduplication guarantee.
 - TCP client replies have a 64 MiB frame limit. Repeated appends can create a
   value too large to return. Such an append can commit before the reply fails,
   and subsequent TCP reads of the full value can time out.
@@ -118,7 +130,10 @@ Cache metadata is intentionally excluded from snapshots and Raft logs.
   write is applied, so 16 matches the group commit batch limit and lets a full
   batch form. Pending connections, buffered frame bytes, KV queue size, and the
   bytes of KV requests that are queued or being served are bounded. Queueing
-  time counts against the request's timeout.
+  time counts against the request's timeout. The server closes the connection
+  if a queue limit is reached or the request expires before execution. The
+  client retries with the same request identity within its deadline. A write
+  already appended to the Raft log can still commit after a client timeout.
 - Elections do not use PreVote. A node that was partitioned keeps starting
   elections and raising its term; when it reconnects, the higher term forces
   the current leader to step down and triggers an unnecessary election.
@@ -143,8 +158,11 @@ costs and what a production-grade alternative would look like.
 ### Whole-state persistence vs. a write-ahead log
 
 `FileRaftStorage` rewrites the complete state (term, vote, snapshot, and every
-retained log entry) to a temporary file, fsyncs it, and atomically renames it
-on every change.
+retained log entry) to a temporary file. It syncs the writing descriptor,
+atomically renames the file, and syncs the containing directory.
+New files use owner-only permissions. When the storage creates parent
+directories, it syncs their directory entries as well. Existing directory
+links are assumed to have been provisioned durably.
 
 File-backed nodes use one ordered persistence worker per node. The Raft core
 releases its state lock while the worker writes the file, so an established
@@ -160,8 +178,8 @@ window of at most 1 ms when only one request is waiting. One save persists
 the batch's log entries. The coordinator registers each request by log index
 and term before scheduling persistence. Application and result delivery can
 continue while a later batch is being saved. Each request waits for its own
-commit and apply result. Requests that expire in the queue are discarded before
-append.
+commit and apply result. Requests that expire in the queue or while awaiting
+an earlier save are checked again before append.
 
 - **Current approach:** recovery is trivial because the file is always a
   complete, consistent image, and there is no torn-write handling to get wrong.
@@ -179,10 +197,13 @@ append.
 
 ### Parallel Voting and Replication
 
-The candidate sends `RequestVote` to its peers in parallel and becomes leader
-as soon as it receives a majority of votes. Vote requests use separate
+The candidate sends `RequestVote` to its peers in parallel. After a majority
+votes for it, the node saves its current-term no-op locally before publishing
+itself as leader. Vote requests use separate
 workers so a replication RPC from an earlier term can finish independently.
-A reply with a higher term still makes the node step down.
+A reply with a higher term invalidates the previous leader's read authority.
+With asynchronous storage, a pending read can observe that change while disk
+I/O is still in progress.
 
 Each configured follower has one worker with at most one replication RPC in
 flight. New writes, reads, and heartbeats wake the workers. Each follower can

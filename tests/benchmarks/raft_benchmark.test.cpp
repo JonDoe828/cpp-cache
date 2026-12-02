@@ -1,9 +1,5 @@
-#include "raft/InProcessTransport.h"
-#include "raft/MemoryRaftStorage.h"
-#include "raft/RaftNode.h"
-#include "storage/CachedKvStore.h"
-#include "storage/InMemoryKvStore.h"
-#include "storage/KvStateMachine.h"
+#include "../raft_cluster_fixture.h"
+#include "../raft_test_support.h"
 
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -15,16 +11,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <iomanip>
 #include <iostream>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,16 +24,11 @@ namespace {
 
 using namespace std::chrono_literals;
 using cppcache::raft::ClientStatus;
-using cppcache::raft::InProcessTransport;
-using cppcache::raft::MemoryRaftStorage;
 using cppcache::raft::NodeId;
-using cppcache::raft::RaftNode;
-using cppcache::raft::Role;
-using cppcache::storage::CachedKvStore;
-using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
-using cppcache::storage::KvStateMachine;
+using raft_test::ThreeNodeCluster;
+using raft_test::waitUntil;
 
 struct Options {
   std::size_t operations{2000};
@@ -50,69 +37,6 @@ struct Options {
 };
 
 Options benchmarkOptions;
-
-bool waitUntil(const std::function<bool()> &condition,
-               std::chrono::milliseconds timeout = 3s) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (condition())
-      return true;
-    std::this_thread::sleep_for(1ms);
-  }
-  return condition();
-}
-
-class ThreeNodeCluster {
-public:
-  ThreeNodeCluster() : transport_(std::make_shared<InProcessTransport>()) {
-    for (NodeId id = 1; id <= 3; ++id) {
-      std::vector<NodeId> peers;
-      for (NodeId peer = 1; peer <= 3; ++peer) {
-        if (peer != id)
-          peers.push_back(peer);
-      }
-
-      auto stateMachine =
-          std::make_unique<KvStateMachine>(std::make_unique<CachedKvStore>(
-              std::make_unique<InMemoryKvStore>(), 256));
-      nodes_[id] = std::make_unique<RaftNode>(
-          id, std::move(peers), std::make_shared<MemoryRaftStorage>(),
-          std::move(stateMachine));
-      nodes_[id]->setTransport(transport_);
-      transport_->registerNode(id, nodes_[id].get());
-    }
-
-    for (auto &[id, node] : nodes_)
-      node->start();
-  }
-
-  ~ThreeNodeCluster() {
-    for (auto &[id, node] : nodes_)
-      node->stop();
-    for (const auto &[id, node] : nodes_)
-      transport_->unregisterNode(id);
-  }
-
-  ThreeNodeCluster(const ThreeNodeCluster &) = delete;
-  ThreeNodeCluster &operator=(const ThreeNodeCluster &) = delete;
-
-  std::optional<NodeId>
-  leader(std::optional<NodeId> excluded = std::nullopt) const {
-    for (const auto &[id, node] : nodes_) {
-      if ((!excluded || id != *excluded) && node->role() == Role::Leader)
-        return id;
-    }
-    return std::nullopt;
-  }
-
-  RaftNode &node(NodeId id) { return *nodes_.at(id); }
-  const auto &nodes() const { return nodes_; }
-  InProcessTransport &transport() { return *transport_; }
-
-private:
-  std::shared_ptr<InProcessTransport> transport_;
-  std::unordered_map<NodeId, std::unique_ptr<RaftNode>> nodes_;
-};
 
 Catch::Clara::Opt positiveCountOption(std::size_t &destination,
                                       const char *name,
@@ -135,11 +59,9 @@ Catch::Clara::Opt positiveCountOption(std::size_t &destination,
 
 NodeId waitForLeader(const ThreeNodeCluster &cluster,
                      std::optional<NodeId> excluded = std::nullopt) {
-  std::optional<NodeId> leader;
-  if (!waitUntil([&] {
-        leader = cluster.leader(excluded);
-        return leader.has_value();
-      }))
+  const auto leader =
+      waitUntil([&] { return cluster.leader(excluded); }, 3s, 1ms);
+  if (!leader)
     throw std::runtime_error("cluster did not elect a leader before timeout");
   return *leader;
 }
@@ -157,7 +79,7 @@ void requireCommitted(const cppcache::raft::SubmitResult &result) {
 }
 
 double runThroughputRound(std::size_t operations) {
-  ThreeNodeCluster cluster;
+  ThreeNodeCluster cluster({}, 256);
   const NodeId leader = waitForLeader(cluster);
   constexpr std::size_t warmupOperations = 100;
   std::uint64_t requestId = 1;
@@ -180,13 +102,15 @@ double runThroughputRound(std::size_t operations) {
   }
   const auto elapsed = std::chrono::steady_clock::now() - started;
 
-  if (!waitUntil([&] {
-        return std::all_of(cluster.nodes().begin(), cluster.nodes().end(),
-                           [&](const auto &entry) {
-                             return entry.second->localRead(finalKey) ==
-                                    finalValue;
-                           });
-      }))
+  if (!waitUntil(
+          [&] {
+            return std::all_of(cluster.nodes().begin(), cluster.nodes().end(),
+                               [&](const auto &entry) {
+                                 return entry.second->localRead(finalKey) ==
+                                        finalValue;
+                               });
+          },
+          3s, 1ms))
     throw std::runtime_error("committed value did not reach every node");
 
   const double seconds = std::chrono::duration<double>(elapsed).count();
@@ -194,7 +118,7 @@ double runThroughputRound(std::size_t operations) {
 }
 
 double runFailoverRound(std::size_t round) {
-  ThreeNodeCluster cluster;
+  ThreeNodeCluster cluster({}, 256);
   const NodeId oldLeader = waitForLeader(cluster);
   requireCommitted(cluster.node(oldLeader).submit(
       put("failover-key", "before", "failover-warmup", 1), 2s));

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -68,5 +69,24 @@ ClientWireRequest decodeClientRequest(std::string_view bytes);
 
 std::string encode(const ClientWireResponse &response);
 ClientWireResponse decodeClientResponse(std::string_view bytes);
+
+class WireDecodeError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
+// An invalid reply payload is equivalent to receiving no usable reply.
+template <typename Response>
+std::optional<Response>
+tryDecodeResponse(const std::optional<std::string> &payload,
+                  Response (*decode)(std::string_view)) {
+  if (!payload)
+    return std::nullopt;
+  try {
+    return decode(*payload);
+  } catch (const WireDecodeError &) {
+    return std::nullopt;
+  }
+}
 
 } // namespace cppcache::raft::tcp

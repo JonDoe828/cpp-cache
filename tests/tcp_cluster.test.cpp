@@ -2,6 +2,7 @@
 
 #include "TcpProtocol.h"
 #include "TcpSocket.h"
+#include "raft/InProcessTransport.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
 #include "raft_test_support.h"
@@ -16,7 +17,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -83,6 +86,25 @@ private:
 };
 
 std::uint16_t availablePort() { return LoopbackSocket{}.port(); }
+
+std::future<bool> replyWithEmptyPayload(const LoopbackSocket &listener,
+                                        std::uint8_t responseType) {
+  return std::async(std::launch::async, [&listener, responseType] {
+    const auto deadline = tcp::Deadline::clock::now() + 2s;
+    pollfd ready{listener.get(), POLLIN, 0};
+    if (::poll(&ready, 1, 2000) != 1 || !(ready.revents & POLLIN))
+      return false;
+    struct AcceptedSocket {
+      int fd;
+      ~AcceptedSocket() {
+        if (fd >= 0)
+          ::close(fd);
+      }
+    } socket{::accept(listener.get(), nullptr, nullptr)};
+    return socket.fd >= 0 && tcp::receiveFrame(socket.fd, deadline) &&
+           tcp::sendFrame(socket.fd, responseType, {}, deadline);
+  });
+}
 
 class PausedReplication final : public cppcache::raft::IRaftTransport {
 public:
@@ -154,18 +176,18 @@ public:
       transports[id]->attach(nodes[id].get());
       nodes[id]->setTransport(transports[id]);
     }
-    for (auto &[id, transport] : transports)
-      transport->start();
-    for (auto &[id, node] : nodes)
-      node->start();
+    try {
+      for (auto &[id, transport] : transports)
+        transport->start();
+      for (auto &[id, node] : nodes)
+        node->start();
+    } catch (...) {
+      shutdown();
+      throw;
+    }
   }
 
-  ~TcpCluster() {
-    for (auto &[id, node] : nodes)
-      node->stop();
-    for (auto &[id, transport] : transports)
-      transport->stop();
-  }
+  ~TcpCluster() { shutdown(); }
 
   std::optional<NodeId> leader(std::optional<NodeId> excluded = std::nullopt) {
     for (const auto &[id, node] : nodes) {
@@ -187,6 +209,14 @@ public:
   std::unordered_map<NodeId, Endpoint> endpoints;
   std::unordered_map<NodeId, std::unique_ptr<RaftNode>> nodes;
   std::unordered_map<NodeId, std::shared_ptr<TcpTransport>> transports;
+
+private:
+  void shutdown() {
+    for (auto &[id, node] : nodes)
+      node->stop();
+    for (auto &[id, transport] : transports)
+      transport->stop();
+  }
 };
 
 } // namespace
@@ -202,6 +232,43 @@ TEST_CASE("TCP endpoint ports require a complete decimal number",
     CAPTURE(endpoint);
     REQUIRE_THROWS_AS(parseEndpoint(endpoint), std::invalid_argument);
   }
+}
+
+TEST_CASE("Raft transports reject aliased peer identities", "[raft][boundary]") {
+  const Endpoint local{"127.0.0.1", 9001};
+  const Endpoint peer{"127.0.0.1", 9002};
+  CHECK_THROWS_AS(TcpTransport(1, local, {{2, peer}, {3, peer}}),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(TcpTransport(1, local, {{2, local}}), std::invalid_argument);
+  CHECK_NOTHROW(TcpTransport(1, local, {{1, local}, {2, peer}}));
+
+  RaftNode node(2, {1}, std::make_shared<MemoryRaftStorage>(),
+                makeInMemoryStateMachine());
+  cppcache::raft::InProcessTransport transport;
+  CHECK_THROWS_AS(transport.registerNode(2, nullptr), std::invalid_argument);
+  CHECK_THROWS_AS(transport.registerNode(3, &node), std::invalid_argument);
+  CHECK_NOTHROW(transport.registerNode(2, &node));
+}
+
+TEST_CASE("TCP peer RPCs treat unreadable replies as unavailable", "[raft][tcp]") {
+  const LoopbackSocket listener;
+  REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);
+  TcpTransport transport(1, {"127.0.0.1", 9001},
+                         {{2, {"127.0.0.1", listener.port()}}}, 2s);
+  const auto checkUnavailable = [&](std::uint8_t responseType, auto request) {
+    auto reply = replyWithEmptyPayload(listener, responseType);
+    CHECK_FALSE(request());
+    CHECK(reply.get());
+  };
+  checkUnavailable(tcp::kRequestVoteResponse, [&] {
+    return transport.requestVote(2, {1, 1, 0, 0});
+  });
+  checkUnavailable(tcp::kAppendEntriesResponse, [&] {
+    return transport.appendEntries(2, {1, 1, 0, 0, {}, 0});
+  });
+  checkUnavailable(tcp::kInstallSnapshotResponse, [&] {
+    return transport.installSnapshot(2, {1, 1, 1, 1, {}});
+  });
 }
 
 TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
@@ -312,32 +379,47 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   address.sin_port = htons(endpoint.port);
+  constexpr auto queuedTimeout = 1000ms;
   const auto payload = tcp::encode(tcp::ClientWireRequest{
       false,
       {cppcache::storage::KvOperation::Put, "expired", "value", "late", 1},
-      200});
-  std::vector<std::unique_ptr<LoopbackSocket>> waiting;
-  std::vector<pollfd> pending;
-  // Every KV worker is occupied. The seventeenth waiting request must be
-  // refused while the buffered writes wait for their deadlines.
-  for (int request = 0; request < 17; ++request) {
-    auto socket = std::make_unique<LoopbackSocket>();
-    REQUIRE(::connect(socket->get(), reinterpret_cast<sockaddr *>(&address),
+      static_cast<std::uint32_t>(queuedTimeout.count())});
+  constexpr std::size_t queueLimit = 16;
+  const std::array<LoopbackSocket, queueLimit + 1> waiting;
+  std::array<pollfd, waiting.size()> pending{};
+  const auto logSizeBeforeQueue = storage->load().log.size();
+  const auto queuingStarted = tcp::Deadline::clock::now();
+  for (std::size_t i = 0; i < waiting.size(); ++i) {
+    const int socket = waiting[i].get();
+    REQUIRE(::connect(socket, reinterpret_cast<sockaddr *>(&address),
                       sizeof(address)) == 0);
-    REQUIRE(tcp::sendFrame(socket->get(), tcp::kClientRequest, payload,
+    REQUIRE(tcp::sendFrame(socket, tcp::kClientRequest, payload,
                            tcp::Deadline::clock::now() + 1s));
-    pending.push_back({socket->get(), POLLIN, 0});
-    waiting.push_back(std::move(socket));
+    pending[i] = {socket, POLLIN, 0};
   }
-  CHECK(::poll(pending.data(), pending.size(), 500) > 0);
-  std::this_thread::sleep_for(250ms);
+  // A connection must close while every queued request is still fresh.
+  REQUIRE(::poll(pending.data(), pending.size(), 500) > 0);
+  REQUIRE(tcp::Deadline::clock::now() < queuingStarted + queuedTimeout);
+  const bool rejected =
+      std::any_of(pending.begin(), pending.end(), [](const pollfd &socket) {
+        if (!(socket.revents & (POLLIN | POLLHUP | POLLERR)))
+          return false;
+        char byte;
+        const auto received =
+            ::recv(socket.fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
+        return received == 0 || (received < 0 && errno == ECONNRESET);
+      });
+  REQUIRE(rejected);
+
+  std::this_thread::sleep_for(queuedTimeout);
   replication->release();
 
   for (auto &write : writes)
     CHECK(write.get() == ClientStatus::Committed);
   const auto deadline = tcp::Deadline::clock::now() + 2s;
   for (const auto &socket : waiting)
-    CHECK_FALSE(tcp::receiveFrame(socket->get(), deadline));
+    CHECK_FALSE(tcp::receiveFrame(socket.get(), deadline));
+  CHECK(storage->load().log.size() == logSizeBeforeQueue);
   CHECK_FALSE(node.localRead("expired"));
 }
 
@@ -532,4 +614,27 @@ TEST_CASE("TCP client tries a later leader after a silent endpoint",
 
   CHECK(client.put("key", "value", "tcp-client", 1).status ==
         ClientStatus::Committed);
+}
+
+TEST_CASE("TCP client tries a later leader after an unreadable reply",
+          "[raft][tcp][integration]") {
+  TcpCluster cluster;
+  const LoopbackSocket listener;
+  REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);
+  const auto leader = waitUntil([&] { return cluster.leader(); }, 4s);
+  REQUIRE(leader);
+  auto reply = replyWithEmptyPayload(listener, tcp::kClientResponse);
+  TcpKvClient client(
+      {{"127.0.0.1", listener.port()}, cluster.endpoints.at(*leader)}, 3s);
+
+  CHECK(client.put("key", "value", "tcp-client", 1).status ==
+        ClientStatus::Committed);
+  CHECK(reply.get());
+}
+
+TEST_CASE("TCP client rejects invalid write identities", "[tcp][boundary]") {
+  const LoopbackSocket endpoint;
+  TcpKvClient client({{"127.0.0.1", endpoint.port()}}, 50ms);
+  CHECK_THROWS_AS(client.put("key", "value", "", 1), std::invalid_argument);
+  CHECK_THROWS_AS(client.put("key", "value", "client", 0), std::invalid_argument);
 }

@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <mutex>
+#include <vector>
 
 namespace cppcache::raft {
 
@@ -20,6 +21,7 @@ public:
 private:
   std::filesystem::path path_;
   mutable std::mutex mutex_;
+  std::vector<std::filesystem::path> pendingDirectorySyncs_;
 };
 
 } // namespace cppcache::raft

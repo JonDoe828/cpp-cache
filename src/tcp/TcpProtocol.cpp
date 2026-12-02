@@ -53,7 +53,7 @@ public:
   bool boolean() {
     const auto value = u8();
     if (value > 1)
-      throw std::runtime_error("invalid wire boolean");
+      throw WireDecodeError("invalid wire boolean");
     return value != 0;
   }
 
@@ -80,12 +80,12 @@ public:
 
   void finish() const {
     if (position_ != bytes_.size())
-      throw std::runtime_error("trailing bytes in wire payload");
+      throw WireDecodeError("trailing bytes in wire payload");
   }
 
   void require(std::size_t size) const {
     if (position_ > bytes_.size() || size > bytes_.size() - position_)
-      throw std::runtime_error("truncated wire payload");
+      throw WireDecodeError("truncated wire payload");
   }
 
 private:
@@ -104,7 +104,7 @@ void writeCommand(Writer &writer, const storage::KvCommand &command) {
 storage::KvCommand readCommand(Reader &reader) {
   const auto operation = reader.u8();
   if (operation > static_cast<std::uint8_t>(storage::KvOperation::NoOp))
-    throw std::runtime_error("invalid wire KV operation");
+    throw WireDecodeError("invalid wire KV operation");
   return {static_cast<storage::KvOperation>(operation), reader.string(),
           reader.string(), reader.string(), reader.u64()};
 }
@@ -166,7 +166,7 @@ AppendEntriesRequest decodeAppendEntries(std::string_view bytes) {
   request.previousLogTerm = reader.u64();
   const auto count = reader.u32();
   if (count > kMaxEntries)
-    throw std::runtime_error("too many entries in append request");
+    throw WireDecodeError("too many entries in append request");
   reader.require(count * kMinimumEntryBytes + sizeof(std::uint64_t));
   request.entries.reserve(count);
   for (std::uint32_t index = 0; index < count; ++index)
@@ -249,10 +249,10 @@ ClientWireRequest decodeClientRequest(std::string_view bytes) {
   if (request.command.key.size() + request.command.value.size() +
           request.command.clientId.size() >
       kMaxCommandBytes)
-    throw std::runtime_error("client command exceeds size limit");
+    throw WireDecodeError("client command exceeds size limit");
   if (request.timeoutMillis == 0 ||
       request.timeoutMillis > kMaxClientTimeoutMillis)
-    throw std::runtime_error("invalid client timeout");
+    throw WireDecodeError("invalid client timeout");
   return request;
 }
 
@@ -279,7 +279,7 @@ ClientWireResponse decodeClientResponse(std::string_view bytes) {
   Reader reader(bytes);
   const auto status = reader.u8();
   if (status > static_cast<std::uint8_t>(ClientStatus::Timeout))
-    throw std::runtime_error("invalid client response status");
+    throw WireDecodeError("invalid client response status");
   ClientWireResponse response;
   response.status = static_cast<ClientStatus>(status);
   if (reader.boolean())

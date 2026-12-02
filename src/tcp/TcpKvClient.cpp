@@ -60,6 +60,8 @@ SubmitResult TcpKvClient::write(storage::KvOperation operation,
                                 const std::string &value,
                                 const std::string &clientId,
                                 std::uint64_t requestId) {
+  if (clientId.empty() || requestId == 0)
+    throw std::invalid_argument("client id and request id are required");
   const auto deadline = tcp::Deadline::clock::now() + timeout_;
   auto response = sendRequest(
       {false, {operation, key, value, clientId, requestId}}, deadline);
@@ -89,15 +91,13 @@ tcp::ClientWireResponse TcpKvClient::sendRequest(tcp::ClientWireRequest request,
       auto index = preferred;
       if (attempt != 0)
         index = attempt <= preferred ? attempt - 1 : attempt;
-      auto payload = tcp::callEndpoint(
-          servers_[index], attemptDeadline, tcp::kClientRequest,
-          tcp::encode(request), tcp::kClientResponse);
-      if (!payload)
-        continue;
-      auto response = tcp::decodeClientResponse(*payload);
-      if (response.status == ClientStatus::Committed) {
+      auto response = tcp::tryDecodeResponse(
+          tcp::callEndpoint(servers_[index], attemptDeadline, tcp::kClientRequest,
+                            tcp::encode(request), tcp::kClientResponse),
+          tcp::decodeClientResponse);
+      if (response && response->status == ClientStatus::Committed) {
         leaderIndex_ = index;
-        return response;
+        return std::move(*response);
       }
     }
     // An empty pass usually means the cluster is electing a leader.

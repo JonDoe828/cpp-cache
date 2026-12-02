@@ -90,7 +90,16 @@ public:
   std::string snapshot() const;
 
 private:
+  friend class RaftNode;
+
   using StateLock = std::unique_lock<std::mutex>;
+  // Prepare only after obtaining mutation access. Neither callback may
+  // reenter the Core.
+  std::optional<LogPosition> appendPreparedBatch(
+      std::optional<Term> expectedTerm,
+      const std::function<std::span<storage::KvCommand>()> &prepare,
+      const std::function<void(LogPosition)> &onAppended);
+  bool isPeer(NodeId peer) const noexcept;
   Term termAt(LogIndex index) const;
   std::size_t offsetOf(LogIndex index) const;
   LogIndex lastLogIndexLocked() const;

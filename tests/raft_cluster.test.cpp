@@ -4,8 +4,8 @@
 #include "raft/InProcessTransport.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
+#include "raft_cluster_fixture.h"
 #include "raft_test_support.h"
-#include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
 #include "storage/KvCodec.h"
 
@@ -20,7 +20,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -33,66 +32,20 @@ using cppcache::raft::RaftCore;
 using cppcache::raft::RaftNode;
 using cppcache::raft::RaftNodeOptions;
 using cppcache::raft::Role;
-using cppcache::storage::CachedKvStore;
 using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
 using cppcache::storage::KvStateMachine;
+using raft_test::ThreeNodeCluster;
 using raft_test::makeInMemoryStateMachine;
 using raft_test::put;
 using raft_test::waitUntil;
 
 namespace {
 
-class ThreeNodeCluster {
-public:
-  explicit ThreeNodeCluster(std::size_t snapshotThreshold = 1000)
-      : transport(std::make_shared<InProcessTransport>()) {
-    RaftNodeOptions options;
-    options.electionTimeout = 150ms;
-    options.heartbeatInterval = 30ms;
-    options.tickInterval = 5ms;
-    options.snapshotThreshold = snapshotThreshold;
-
-    for (NodeId id = 1; id <= 3; ++id) {
-      std::vector<NodeId> peers;
-      for (NodeId peer = 1; peer <= 3; ++peer) {
-        if (peer != id)
-          peers.push_back(peer);
-      }
-      auto storage = std::make_shared<MemoryRaftStorage>();
-      storages.emplace(id, storage);
-      auto stateMachine =
-          std::make_unique<KvStateMachine>(std::make_unique<CachedKvStore>(
-              std::make_unique<InMemoryKvStore>(), 16));
-      nodes[id] = std::make_unique<RaftNode>(id, peers, storage,
-                                             std::move(stateMachine), options);
-      nodes[id]->setTransport(transport);
-      transport->registerNode(id, nodes[id].get());
-    }
-    for (auto &[id, node] : nodes)
-      node->start();
-  }
-
-  ~ThreeNodeCluster() {
-    for (auto &[id, node] : nodes) {
-      node->stop();
-      transport->unregisterNode(id);
-    }
-  }
-
-  std::optional<NodeId> leader(std::optional<NodeId> excluded = std::nullopt) {
-    for (const auto &[id, node] : nodes) {
-      if ((!excluded || id != *excluded) && node->role() == Role::Leader)
-        return id;
-    }
-    return std::nullopt;
-  }
-
-  std::shared_ptr<InProcessTransport> transport;
-  std::unordered_map<NodeId, std::shared_ptr<MemoryRaftStorage>> storages;
-  std::unordered_map<NodeId, std::unique_ptr<RaftNode>> nodes;
-};
+constexpr RaftNodeOptions clusterOptions(std::size_t snapshotThreshold = 1000) {
+  return {150ms, 30ms, 5ms, snapshotThreshold};
+}
 
 // Grants every vote and drops every replication message, so a leader elected
 // through it can append entries but never commit them.
@@ -150,7 +103,7 @@ bool submitUntilCommitted(ThreeNodeCluster &cluster, NodeId excluded,
       std::this_thread::sleep_for(10ms);
       continue;
     }
-    if (cluster.nodes.at(*leader)->submit(command, 2s).status ==
+    if (cluster.node(*leader).submit(command, 2s).status ==
         ClientStatus::Committed)
       return true;
   }
@@ -403,15 +356,15 @@ private:
 
 TEST_CASE("three-node Raft cluster replicates committed KV commands",
           "[raft][cluster]") {
-  ThreeNodeCluster cluster;
+  ThreeNodeCluster cluster(clusterOptions(), 16);
   const auto elected = waitUntil([&] { return cluster.leader(); });
   REQUIRE(elected);
   const NodeId leader = *elected;
 
-  const auto result = cluster.nodes.at(leader)->submit(put("value", 1), 2s);
+  const auto result = cluster.node(leader).submit(put("value", 1), 2s);
   REQUIRE(result.status == ClientStatus::Committed);
   REQUIRE(waitUntil([&] {
-    for (const auto &[id, node] : cluster.nodes) {
+    for (const auto &[id, node] : cluster.nodes()) {
       if (node->localRead("key") != "value")
         return false;
     }
@@ -419,31 +372,31 @@ TEST_CASE("three-node Raft cluster replicates committed KV commands",
   }));
 
   NodeId follower = leader == 1 ? 2 : 1;
-  REQUIRE(cluster.nodes.at(follower)->submit(put("ignored", 2), 100ms).status ==
+  REQUIRE(cluster.node(follower).submit(put("ignored", 2), 100ms).status ==
           ClientStatus::NotLeader);
 }
 
 TEST_CASE("Raft elects a replacement leader after a partition",
           "[raft][cluster][partition]") {
-  ThreeNodeCluster cluster;
+  ThreeNodeCluster cluster(clusterOptions(), 16);
   const auto elected = waitUntil([&] { return cluster.leader(); });
   REQUIRE(elected);
   const NodeId oldLeader = *elected;
-  cluster.transport->isolate(oldLeader);
+  cluster.transport().isolate(oldLeader);
 
   const auto newLeader = waitUntil([&] { return cluster.leader(oldLeader); }, 4s);
   REQUIRE(newLeader);
-  REQUIRE(cluster.nodes.at(*newLeader)
-              ->submit(put("after-failover", 1), 2s)
-              .status == ClientStatus::Committed);
-  REQUIRE(cluster.nodes.at(oldLeader)->read("key", 150ms).status ==
+  REQUIRE(
+      cluster.node(*newLeader).submit(put("after-failover", 1), 2s).status ==
+      ClientStatus::Committed);
+  REQUIRE(cluster.node(oldLeader).read("key", 150ms).status ==
           ClientStatus::Timeout);
 
-  cluster.transport->heal(oldLeader);
+  cluster.transport().heal(oldLeader);
   REQUIRE(waitUntil([&] {
-    return cluster.nodes.at(oldLeader)->localRead("key") == "after-failover";
+    return cluster.node(oldLeader).localRead("key") == "after-failover";
   }));
-  REQUIRE(cluster.nodes.at(oldLeader)->role() == Role::Follower);
+  REQUIRE(cluster.node(oldLeader).role() == Role::Follower);
 }
 
 TEST_CASE("Raft elects a leader while one vote request is blocked",
@@ -595,42 +548,41 @@ TEST_CASE("Raft reads require acknowledgements from distinct peers",
 
 TEST_CASE("Raft installs a snapshot on a lagging follower",
           "[raft][cluster][snapshot]") {
-  ThreeNodeCluster cluster(3);
+  ThreeNodeCluster cluster(clusterOptions(3), 16);
   const auto elected = waitUntil([&] { return cluster.leader(); });
   REQUIRE(elected);
   const NodeId leader = *elected;
   NodeId lagging = 3;
   if (lagging == leader)
     lagging = 2;
-  cluster.transport->isolate(lagging);
+  cluster.transport().isolate(lagging);
 
   for (std::uint64_t request = 1; request <= 6; ++request) {
-    REQUIRE(cluster.nodes.at(leader)
-                ->submit(put("value-" + std::to_string(request), request), 2s)
+    REQUIRE(cluster.node(leader)
+                .submit(put("value-" + std::to_string(request), request), 2s)
                 .status == ClientStatus::Committed);
   }
-  REQUIRE(cluster.nodes.at(leader)->commitIndex() >= 7);
+  REQUIRE(cluster.node(leader).commitIndex() >= 7);
   REQUIRE(waitUntil([&] {
-    return cluster.storages.at(leader)->load().snapshotIndex >
-           cluster.nodes.at(lagging)->commitIndex();
+    return cluster.storage(leader).load().snapshotIndex >
+           cluster.node(lagging).commitIndex();
   }));
 
-  cluster.transport->heal(lagging);
-  REQUIRE(waitUntil([&] {
-    return cluster.nodes.at(lagging)->localRead("key") == "value-6";
-  }));
+  cluster.transport().heal(lagging);
+  REQUIRE(waitUntil(
+      [&] { return cluster.node(lagging).localRead("key") == "value-6"; }));
 }
 
 TEST_CASE("Raft catches up a follower that lags by several append batches",
           "[raft][cluster][replication]") {
-  ThreeNodeCluster cluster(0);
+  ThreeNodeCluster cluster(clusterOptions(0), 16);
   const auto elected = waitUntil([&] { return cluster.leader(); });
   REQUIRE(elected);
   const NodeId leader = *elected;
   NodeId lagging = 3;
   if (lagging == leader)
     lagging = 2;
-  cluster.transport->isolate(lagging);
+  cluster.transport().isolate(lagging);
 
   const std::uint64_t writes =
       cppcache::raft::RaftCore::kMaxAppendEntriesPerRequest + 10;
@@ -639,23 +591,23 @@ TEST_CASE("Raft catches up a follower that lags by several append batches",
         cluster, lagging, put("value-" + std::to_string(request), request)));
   }
 
-  cluster.transport->heal(lagging);
+  cluster.transport().heal(lagging);
   const std::string lastValue = "value-" + std::to_string(writes);
   REQUIRE(waitUntil(
-      [&] { return cluster.nodes.at(lagging)->localRead("key") == lastValue; },
+      [&] { return cluster.node(lagging).localRead("key") == lastValue; },
       10s));
 }
 
 TEST_CASE("Raft worker survives repeated concurrent leader step-down",
           "[raft][cluster][regression]") {
-  ThreeNodeCluster cluster(2);
+  ThreeNodeCluster cluster(clusterOptions(2), 16);
   REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
 
   std::atomic<bool> running{true};
   std::thread higherTermVotes([&] {
     cppcache::raft::Term term = 100;
     while (running.load(std::memory_order_relaxed)) {
-      for (auto &[id, node] : cluster.nodes) {
+      for (auto &[id, node] : cluster.nodes()) {
         const NodeId candidate = id == 1 ? 2 : 1;
         (void)node->handleRequestVote(
             {term, candidate, node->commitIndex(), term});
@@ -669,60 +621,42 @@ TEST_CASE("Raft worker survives repeated concurrent leader step-down",
   running.store(false, std::memory_order_relaxed);
   higherTermVotes.join();
 
-  for (const auto &[id, node] : cluster.nodes) {
+  for (const auto &[id, node] : cluster.nodes()) {
     REQUIRE(node->currentTerm() >= 100);
     REQUIRE_FALSE(node->workerFailure());
   }
 }
 
-TEST_CASE("Raft validates snapshots before changing durable progress",
-          "[raft][snapshot][regression]") {
-  auto node = std::make_unique<RaftNode>(1, std::vector<NodeId>{},
-                                         std::make_shared<MemoryRaftStorage>(),
-                                         makeInMemoryStateMachine());
-
-  cppcache::storage::KvSnapshot oversized;
-  for (std::size_t client = 1; client <= KvStateMachine::kMaxTrackedClients + 1;
-       ++client) {
-    oversized.clients.emplace(
-        "client-" + std::to_string(client),
-        cppcache::storage::ClientRequestRecord{1, client});
-  }
-  oversized.lastApplySequence = oversized.clients.size();
-  const auto encoded = cppcache::storage::encodeSnapshot(oversized);
-
-  REQUIRE_THROWS(node->handleInstallSnapshot({1, 2, 5, 1, encoded}));
-  REQUIRE(node->currentTerm() == 0);
-  REQUIRE(node->commitIndex() == 0);
-  REQUIRE_FALSE(node->localRead("key"));
-}
-
 TEST_CASE("Raft halts when the state machine rejects an installed snapshot",
           "[raft][snapshot][regression]") {
-  RaftNode node(1, {2, 3}, std::make_shared<MemoryRaftStorage>(),
-                makeInMemoryStateMachine());
-  const auto put = [](cppcache::raft::Term term, const std::string &key,
-                      std::uint64_t request) {
-    return cppcache::raft::LogEntry{
-        term, {KvOperation::Put, key, "v", "writer", request}};
+  class FailingRestoreStore final : public cppcache::storage::IKvStore {
+  public:
+    std::optional<std::string> get(const std::string &) override {
+      return std::nullopt;
+    }
+    void put(const std::string &, const std::string &) override {}
+    bool erase(const std::string &) override { return false; }
+    std::size_t size() const override { return 0; }
+    Entries snapshot() const override { return {}; }
+    void restore(const Entries &) override {
+      throw std::runtime_error("injected snapshot restore failure");
+    }
   };
-  REQUIRE(node.handleAppendEntries(
-                  {1, 2, 0, 0, {put(1, "k1", 1), put(1, "k2", 2)}, 2})
-              .success);
 
-  // Decodes fine, but restore() rejects it: the client record's apply
-  // sequence is larger than the snapshot's last apply sequence.
-  cppcache::storage::KvSnapshot bad;
-  bad.entries.emplace("from-snapshot", "1");
-  bad.clients.emplace("writer", cppcache::storage::ClientRequestRecord{9, 5});
-  bad.lastApplySequence = 1;
-  REQUIRE_THROWS(node.handleInstallSnapshot(
-      {1, 2, 10, 1, cppcache::storage::encodeSnapshot(bad)}));
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftNode node(1, {2, 3}, storage,
+                std::make_unique<KvStateMachine>(
+                    std::make_unique<FailingRestoreStore>()));
+  cppcache::storage::KvSnapshot snapshot;
+  snapshot.entries.emplace("from-snapshot", "1");
+  REQUIRE_THROWS_AS(
+      node.handleInstallSnapshot(
+          {1, 2, 10, 1, cppcache::storage::encodeSnapshot(snapshot)}),
+      std::runtime_error);
 
-  // The core already advanced to the snapshot, so the node must not keep
-  // answering with a state machine that never received it.
+  REQUIRE(storage->load().snapshotIndex == 10);
   REQUIRE_THROWS(
-      node.handleAppendEntries({1, 2, 10, 1, {put(1, "k11", 11)}, 11}));
+      node.handleAppendEntries({1, 2, 10, 1, {{1, put("next", 1)}}, 11}));
 }
 
 TEST_CASE("Raft submit reports NotLeader when its entry was overwritten",
@@ -922,11 +856,14 @@ public:
     return inner_.load();
   }
   void save(const cppcache::raft::PersistedRaftState &state) override {
-    if (fail)
+    if (fail) {
+      failureObserved.store(true);
       throw std::runtime_error("injected disk failure");
+    }
     inner_.save(state);
   }
   std::atomic<bool> fail{false};
+  std::atomic<bool> failureObserved{false};
 
 private:
   MemoryRaftStorage inner_;
@@ -975,12 +912,15 @@ TEST_CASE("In-process transport keeps a failing peer from killing callers",
       nodes[1]->submit({KvOperation::Put, "a", "1", "client", 1}, 2s).status ==
       ClientStatus::Committed);
 
+  REQUIRE(waitUntil([&] { return nodes[3]->localRead("a") == "1"; }));
   flaky->fail = true; // node 3's disk starts failing
   cppcache::raft::SubmitResult second;
   REQUIRE_NOTHROW(
       second = nodes[1]->submit({KvOperation::Put, "b", "2", "client", 2}, 2s));
   REQUIRE(second.status == ClientStatus::Committed);
-  std::this_thread::sleep_for(200ms);
+  REQUIRE(waitUntil([&] { return flaky->failureObserved.load(); }));
+  // Join the replication worker before examining whether the error escaped.
+  nodes[1]->stop();
   REQUIRE_FALSE(nodes[1]->workerFailure());
   REQUIRE_FALSE(nodes[2]->workerFailure());
 }

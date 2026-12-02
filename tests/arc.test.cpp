@@ -1,12 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
+#include <array>
 #include <new>
 #include <string>
-#include <thread>
 
 #include "cache/ArcCache.h"
 #include "cache_test_support.h"
+#include "concurrent_test_support.h"
 
 using cppcache::cache::ArcCache;
 using cache_test::FlakyKey;
@@ -155,26 +155,16 @@ TEST_CASE("ARC: accepts any integer capacity type", "[arc][boundary]") {
 TEST_CASE("ARC: concurrent reads and writes preserve capacity",
           "[arc][thread]") {
   ArcCache<int, int> cache(32);
-  std::atomic<bool> start{false};
+  constexpr std::array offsets{0, 7, 13};
 
-  auto worker = [&](int offset) {
-    while (!start.load(std::memory_order_acquire)) {
-    }
+  test_support::runConcurrently(offsets.size(), [&](std::size_t worker) {
     for (int i = 0; i < 2000; ++i) {
-      const int key = (i + offset) % 64;
+      const int key = (i + offsets[worker]) % 64;
       cache.put(key, i);
       int value = 0;
       (void)cache.get(key, value);
     }
-  };
-
-  std::thread first(worker, 0);
-  std::thread second(worker, 7);
-  std::thread third(worker, 13);
-  start.store(true, std::memory_order_release);
-  first.join();
-  second.join();
-  third.join();
+  });
 
   REQUIRE(cache.size() <= 32);
 }

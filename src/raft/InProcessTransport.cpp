@@ -3,6 +3,7 @@
 #include "raft/RaftNode.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace cppcache::raft {
 namespace {
@@ -24,6 +25,8 @@ forwardRpc(RaftNode *node, const Request &request,
 } // namespace
 
 void InProcessTransport::registerNode(NodeId id, RaftNode *node) {
+  if (!node || node->id() != id)
+    throw std::invalid_argument("in-process transport node id mismatch");
   std::lock_guard<std::mutex> lock(mutex_);
   nodes_[id] = node;
 }

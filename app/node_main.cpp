@@ -104,8 +104,11 @@ Configuration parseArguments(int argc, char **argv) {
         throw std::invalid_argument("peer must have id=host:port form");
       const auto id = parseNumber<NodeId>(
           std::string_view(value).substr(0, separator), option);
-      configuration.peers[id] =
-          cppcache::raft::parseEndpoint(value.substr(separator + 1));
+      if (id == 0)
+        throw std::invalid_argument("--peer id must be greater than zero");
+      auto endpoint = cppcache::raft::parseEndpoint(value.substr(separator + 1));
+      if (!configuration.peers.emplace(id, std::move(endpoint)).second)
+        throw std::invalid_argument("duplicate --peer id: " + std::to_string(id));
     } else if (option == "--data") {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
@@ -167,50 +170,54 @@ int main(int argc, char **argv) {
       clientTransport->attach(&node);
     }
 
-    const bool automatic =
-        configuration.cachePolicy.policy == CachePolicy::Auto;
-    auto activePolicy = cacheStatus->activePolicy();
-    std::signal(SIGINT, requestStop);
-    std::signal(SIGTERM, requestStop);
-    try {
+    {
+      struct StopOnExit {
+        cppcache::raft::RaftNode &node;
+        TcpTransport &peerTransport;
+        TcpTransport *clientTransport;
+
+        ~StopOnExit() {
+          // Wake pending client requests before joining their TCP handlers.
+          node.stop();
+          if (clientTransport)
+            clientTransport->stop();
+          peerTransport.stop();
+        }
+      } stopOnExit{node, *transport, clientTransport.get()};
+
+      const bool automatic =
+          configuration.cachePolicy.policy == CachePolicy::Auto;
+      auto activePolicy = cacheStatus->activePolicy();
+      std::signal(SIGINT, requestStop);
+      std::signal(SIGTERM, requestStop);
       transport->start(clientTransport ? TcpTransport::Traffic::Raft
                                        : TcpTransport::Traffic::Shared);
       if (clientTransport)
         clientTransport->start(TcpTransport::Traffic::Client);
       node.start();
-    } catch (...) {
-      // TCP handlers hold a raw pointer to this node.
-      if (clientTransport)
-        clientTransport->stop();
-      transport->stop();
-      throw;
-    }
-    std::cout << "node " << configuration.id << " listening on "
-              << configuration.listen.host << ':' << configuration.listen.port
-              << '\n'
-              << "cache policy " << configuration.cachePolicy.name << '\n';
-    if (configuration.peerListen)
-      std::cout << "Raft peers listening on " << configuration.peerListen->host
-                << ':' << configuration.peerListen->port << '\n';
-    if (automatic)
-      std::cout << "active cache policy " << cachePolicyName(activePolicy)
-                << std::endl;
-    while (!stopRequested.test(std::memory_order_relaxed) &&
-           !node.workerFailure()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (automatic) {
-        const auto selectedPolicy = cacheStatus->activePolicy();
-        if (activePolicy != selectedPolicy) {
-          activePolicy = selectedPolicy;
-          std::cout << "active cache policy " << cachePolicyName(activePolicy)
-                    << std::endl;
+      std::cout << "node " << configuration.id << " listening on "
+                << configuration.listen.host << ':' << configuration.listen.port
+                << '\n'
+                << "cache policy " << configuration.cachePolicy.name << '\n';
+      if (configuration.peerListen)
+        std::cout << "Raft peers listening on " << configuration.peerListen->host
+                  << ':' << configuration.peerListen->port << '\n';
+      if (automatic)
+        std::cout << "active cache policy " << cachePolicyName(activePolicy)
+                  << std::endl;
+      while (!stopRequested.test(std::memory_order_relaxed) &&
+             !node.workerFailure()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (automatic) {
+          const auto selectedPolicy = cacheStatus->activePolicy();
+          if (activePolicy != selectedPolicy) {
+            activePolicy = selectedPolicy;
+            std::cout << "active cache policy " << cachePolicyName(activePolicy)
+                      << std::endl;
+          }
         }
       }
     }
-    node.stop();
-    if (clientTransport)
-      clientTransport->stop();
-    transport->stop();
     if (const auto failure = node.workerFailure()) {
       std::cerr << "node worker failed: " << *failure << '\n';
       return 1;

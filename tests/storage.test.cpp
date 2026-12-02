@@ -1,17 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "concurrent_test_support.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
 #include "storage/KvCodec.h"
 #include "storage/KvStateMachine.h"
 
+#include <algorithm>
 #include <array>
-#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <thread>
-#include <vector>
 
 using cppcache::storage::CachedKvStore;
 using cppcache::storage::IKvStore;
@@ -69,12 +68,18 @@ TEST_CASE("in-memory KV store supports CRUD and snapshots", "[storage]") {
 }
 
 TEST_CASE("cache eviction never removes authoritative KV data", "[storage]") {
-  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 1);
+  auto backingStore = std::make_unique<ReadCountingStore>();
+  const auto *readCounter = backingStore.get();
+  CachedKvStore store(std::move(backingStore), 1, CachePolicy::Lru);
   store.put("alpha", "one");
+  REQUIRE(store.get("alpha") == "one");
+  REQUIRE(readCounter->reads == 0);
+
   store.put("beta", "two");
 
   REQUIRE(store.size() == 2);
   REQUIRE(store.get("alpha") == "one");
+  REQUIRE(readCounter->reads == 1);
   REQUIRE(store.get("beta") == "two");
 }
 
@@ -232,6 +237,21 @@ TEST_CASE("KV state machine rejects duplicate client requests",
   REQUIRE(stateMachine.get("key") == "first");
 }
 
+TEST_CASE("KV rejects invalid operations before encoding or deduplication",
+          "[state-machine][codec][boundary]") {
+  KvStateMachine stateMachine(std::make_unique<InMemoryKvStore>());
+  const KvCommand invalid{static_cast<KvOperation>(256), "key", "ignored",
+                          "client-1", 1};
+  REQUIRE_THROWS_AS(cppcache::storage::encodeCommand(invalid),
+                    std::invalid_argument);
+  REQUIRE_THROWS_AS(stateMachine.apply(invalid), std::invalid_argument);
+  CHECK_FALSE(stateMachine.get("key"));
+
+  REQUIRE(stateMachine.apply({KvOperation::Put, "key", "accepted", "client-1", 1})
+              .applied);
+  CHECK(stateMachine.get("key") == "accepted");
+}
+
 TEST_CASE("KV snapshots preserve data and request deduplication",
           "[state-machine][snapshot]") {
   KvStateMachine source(std::make_unique<InMemoryKvStore>());
@@ -331,26 +351,21 @@ TEST_CASE("KV command and snapshot codecs reject ambiguity", "[raft][codec]") {
 TEST_CASE("KV state machine serializes concurrent command application",
           "[state-machine][thread]") {
   KvStateMachine stateMachine(std::make_unique<InMemoryKvStore>());
-  std::atomic<bool> start{false};
-  std::vector<std::thread> workers;
+  constexpr std::array writerBytes{'a', 'b', 'c', 'd'};
+  constexpr int requestsPerWriter = 200;
 
-  for (int worker = 0; worker < 4; ++worker) {
-    workers.emplace_back([&, worker] {
-      while (!start.load(std::memory_order_acquire)) {
-      }
-      for (std::uint64_t request = 1; request <= 200; ++request) {
-        stateMachine.apply({KvOperation::Put, "key-" + std::to_string(worker),
-                            std::to_string(request),
-                            "client-" + std::to_string(worker), request});
-      }
-    });
+  test_support::runConcurrently(writerBytes.size(), [&](std::size_t writer) {
+    const std::string value(1, writerBytes[writer]);
+    const auto clientId = "client-" + std::to_string(writer);
+    for (std::uint64_t request = 1; request <= requestsPerWriter; ++request)
+      stateMachine.apply({KvOperation::Append, "key", value, clientId, request});
+  });
+
+  const auto result = stateMachine.get("key");
+  REQUIRE(result);
+  REQUIRE(result->size() == writerBytes.size() * requestsPerWriter);
+  for (char byte : writerBytes) {
+    CAPTURE(byte);
+    CHECK(std::count(result->begin(), result->end(), byte) == requestsPerWriter);
   }
-
-  start.store(true, std::memory_order_release);
-  for (auto &worker : workers)
-    worker.join();
-
-  REQUIRE(stateMachine.size() == 4);
-  for (int worker = 0; worker < 4; ++worker)
-    REQUIRE(stateMachine.get("key-" + std::to_string(worker)) == "200");
 }

@@ -1,12 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
 #include <new>
 #include <string>
-#include <thread>
 
 #include "cache/LfuCache.h"
 #include "cache_test_support.h"
+#include "concurrent_test_support.h"
 
 using cppcache::cache::LfuCache;
 using cache_test::FlakyKey;
@@ -186,31 +185,17 @@ TEST_CASE("LFU: concurrent smoke test (no crash, values readable)",
           "[lfu][thread]") {
   LfuCache<int, int> cache(50);
 
-  std::atomic<bool> start{false};
-  auto writer = [&] {
-    while (!start.load(std::memory_order_acquire)) {
+  test_support::runConcurrently(4, [&](std::size_t worker) {
+    if (worker < 2) {
+      for (int i = 0; i < 2000; ++i)
+        cache.put(i % 100, i);
+      return;
     }
-    for (int i = 0; i < 2000; ++i) {
-      cache.put(i % 100, i);
-    }
-  };
 
-  auto reader = [&] {
-    while (!start.load(std::memory_order_acquire)) {
-    }
     int out = 0;
-    for (int i = 0; i < 2000; ++i) {
+    for (int i = 0; i < 2000; ++i)
       (void)cache.get(i % 100, out);
-    }
-  };
-
-  std::thread t1(writer), t2(writer), t3(reader), t4(reader);
-  start.store(true, std::memory_order_release);
-
-  t1.join();
-  t2.join();
-  t3.join();
-  t4.join();
+  });
 
   cache.put(1000, 42);
   int value = 0;

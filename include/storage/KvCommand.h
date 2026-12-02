@@ -7,6 +7,10 @@ namespace cppcache::storage {
 
 enum class KvOperation { Put, Append, Erase, NoOp };
 
+constexpr bool isValidKvOperation(KvOperation operation) noexcept {
+  return operation >= KvOperation::Put && operation <= KvOperation::NoOp;
+}
+
 struct KvCommand {
   KvOperation operation{KvOperation::Put};
   std::string key;
