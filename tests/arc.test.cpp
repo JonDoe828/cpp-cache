@@ -6,8 +6,11 @@
 #include <thread>
 
 #include "cache/ArcCache.h"
+#include "cache_test_support.h"
 
 using cppcache::cache::ArcCache;
+using cache_test::FlakyKey;
+using cache_test::ScopedCopyFailure;
 
 TEST_CASE("ARC: reads back inserted and updated values", "[arc]") {
   ArcCache<int, std::string> cache(2);
@@ -178,21 +181,6 @@ TEST_CASE("ARC: concurrent reads and writes preserve capacity",
 
 namespace {
 
-// Key whose copy constructor throws on the Nth copy after being armed.
-struct FlakyKey {
-  int id{0};
-  static inline int copiesUntilThrow = 0; // 0 = never throw
-
-  FlakyKey() = default;
-  explicit FlakyKey(int value) : id(value) {}
-  FlakyKey(const FlakyKey &other) : id(other.id) {
-    if (copiesUntilThrow > 0 && --copiesUntilThrow == 0)
-      throw std::bad_alloc();
-  }
-  FlakyKey &operator=(const FlakyKey &) = default;
-  bool operator==(const FlakyKey &other) const { return id == other.id; }
-};
-
 struct RejectingValue {
   int number{0};
 
@@ -208,12 +196,6 @@ struct RejectingValue {
 };
 
 } // namespace
-
-template <> struct std::hash<FlakyKey> {
-  std::size_t operator()(const FlakyKey &key) const noexcept {
-    return std::hash<int>{}(key.id);
-  }
-};
 
 TEST_CASE("ARC: failed value insertion leaves no resident entry", "[arc]") {
   ArcCache<int, RejectingValue> cache(1);
@@ -238,9 +220,10 @@ TEST_CASE("ARC: moving a T2 key to the front survives a throwing key copy",
   int value = 0;
   REQUIRE(cache.get(FlakyKey(1), value)); // key 1 moves to T2
 
-  FlakyKey::copiesUntilThrow = 1;
-  REQUIRE_NOTHROW(cache.get(FlakyKey(1), value));
-  FlakyKey::copiesUntilThrow = 0;
+  {
+    const ScopedCopyFailure failCopy(1);
+    REQUIRE_NOTHROW(cache.get(FlakyKey(1), value));
+  }
 
   REQUIRE(cache.get(FlakyKey(1), value));
   REQUIRE(value == 1);
@@ -252,12 +235,13 @@ TEST_CASE("ARC: promotion to T2 keeps the entry when a key copy throws",
   cache.put(FlakyKey(1), 1);
 
   int value = 0;
-  FlakyKey::copiesUntilThrow = 1;
-  try {
-    (void)cache.get(FlakyKey(1), value);
-  } catch (const std::bad_alloc &) {
+  {
+    const ScopedCopyFailure failCopy(1);
+    try {
+      (void)cache.get(FlakyKey(1), value);
+    } catch (const std::bad_alloc &) {
+    }
   }
-  FlakyKey::copiesUntilThrow = 0;
 
   REQUIRE(cache.get(FlakyKey(1), value));
   REQUIRE(value == 1);

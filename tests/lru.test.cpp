@@ -5,9 +5,12 @@
 #include <string>
 
 #include "cache/LruCache.h"
+#include "cache_test_support.h"
 
 using cppcache::cache::ICachePolicy;
 using cppcache::cache::LruCache;
+using cache_test::FlakyKey;
+using cache_test::ScopedCopyFailure;
 using cppcache::cache::LruKCache;
 using cppcache::cache::ShardedLruCache;
 
@@ -329,38 +332,14 @@ TEST_CASE("Sharded LRU: non-positive shard count has a safe fallback",
   REQUIRE(value == "a");
 }
 
-namespace {
-
-// Key whose copy constructor throws on the Nth copy after being armed.
-struct FlakyKey {
-  int id{0};
-  static inline int copiesUntilThrow = 0; // 0 = never throw
-
-  FlakyKey() = default;
-  explicit FlakyKey(int value) : id(value) {}
-  FlakyKey(const FlakyKey &other) : id(other.id) {
-    if (copiesUntilThrow > 0 && --copiesUntilThrow == 0)
-      throw std::bad_alloc();
-  }
-  FlakyKey &operator=(const FlakyKey &) = default;
-  bool operator==(const FlakyKey &other) const { return id == other.id; }
-};
-
-} // namespace
-
-template <> struct std::hash<FlakyKey> {
-  std::size_t operator()(const FlakyKey &key) const noexcept {
-    return std::hash<int>{}(key.id);
-  }
-};
-
 TEST_CASE("LRU: failed insertion leaves no orphan list node", "[lru]") {
   LruCache<FlakyKey, int> cache(1);
 
   // The list insert copies the key once, the index insert a second time.
-  FlakyKey::copiesUntilThrow = 2;
-  REQUIRE_THROWS_AS(cache.put(FlakyKey(1), 1), std::bad_alloc);
-  FlakyKey::copiesUntilThrow = 0;
+  {
+    const ScopedCopyFailure failCopy(2);
+    REQUIRE_THROWS_AS(cache.put(FlakyKey(1), 1), std::bad_alloc);
+  }
 
   cache.put(FlakyKey(2), 2);
   cache.put(FlakyKey(3), 3);

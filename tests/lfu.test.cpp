@@ -6,8 +6,11 @@
 #include <thread>
 
 #include "cache/LfuCache.h"
+#include "cache_test_support.h"
 
 using cppcache::cache::LfuCache;
+using cache_test::FlakyKey;
+using cache_test::ScopedCopyFailure;
 using cppcache::cache::ShardedLfuCache;
 
 TEST_CASE("LFU: put/get basic works", "[lfu]") {
@@ -123,16 +126,23 @@ TEST_CASE("LFU: purge clears all entries", "[lfu]") {
 }
 
 TEST_CASE("LFU: aging preserves a valid eviction frequency", "[lfu][aging]") {
-  LfuCache<int, std::string> cache(1, 300);
+  LfuCache<int, std::string> cache(2, 2);
   cache.put(1, "hot");
+  cache.put(2, "warm");
 
-  for (int i = 0; i < 301; ++i)
+  // Aging lowers the old hot key's frequency from 5 to 2. The warm
+  // key then reaches 3 and survives the next eviction.
+  for (int i = 0; i < 4; ++i)
     REQUIRE(cache.get(1) == "hot");
+  for (int i = 0; i < 2; ++i)
+    REQUIRE(cache.get(2) == "warm");
 
-  cache.put(2, "new");
+  cache.put(3, "new");
   std::string value;
   REQUIRE_FALSE(cache.get(1, value));
   REQUIRE(cache.get(2, value));
+  REQUIRE(value == "warm");
+  REQUIRE(cache.get(3, value));
   REQUIRE(value == "new");
 }
 
@@ -208,36 +218,13 @@ TEST_CASE("LFU: concurrent smoke test (no crash, values readable)",
   REQUIRE(value == 42);
 }
 
-namespace {
-
-// Key whose copy constructor throws on the Nth copy after being armed.
-struct FlakyKey {
-  int id{0};
-  static inline int copiesUntilThrow = 0; // 0 = never throw
-
-  FlakyKey() = default;
-  explicit FlakyKey(int value) : id(value) {}
-  FlakyKey(const FlakyKey &other) : id(other.id) {
-    if (copiesUntilThrow > 0 && --copiesUntilThrow == 0)
-      throw std::bad_alloc();
-  }
-  FlakyKey &operator=(const FlakyKey &) = default;
-  bool operator==(const FlakyKey &other) const { return id == other.id; }
-};
-
-} // namespace
-
-template <> struct std::hash<FlakyKey> {
-  std::size_t operator()(const FlakyKey &key) const noexcept {
-    return std::hash<int>{}(key.id);
-  }
-};
-
 TEST_CASE("LFU: failed value insertion does not obstruct later eviction",
           "[lfu]") {
   LfuCache<int, FlakyKey> cache(1);
-  FlakyKey::copiesUntilThrow = 1;
-  REQUIRE_THROWS_AS(cache.put(1, FlakyKey(10)), std::bad_alloc);
+  {
+    const ScopedCopyFailure failCopy(1);
+    REQUIRE_THROWS_AS(cache.put(1, FlakyKey(10)), std::bad_alloc);
+  }
 
   cache.put(2, FlakyKey(20));
   cache.put(3, FlakyKey(30));
@@ -256,8 +243,10 @@ TEST_CASE("LFU: failed aging leaves every entry usable", "[lfu][aging]") {
 
   int value = 0;
   REQUIRE(cache.get(FlakyKey(1), value));
-  FlakyKey::copiesUntilThrow = 2;
-  REQUIRE_THROWS_AS(cache.get(FlakyKey(1), value), std::bad_alloc);
+  {
+    const ScopedCopyFailure failCopy(2);
+    REQUIRE_THROWS_AS(cache.get(FlakyKey(1), value), std::bad_alloc);
+  }
 
   REQUIRE(cache.get(FlakyKey(2), value));
   REQUIRE(value == 20);
@@ -271,9 +260,10 @@ TEST_CASE("LFU: promotion does not copy the key and stays consistent",
   cache.put(FlakyKey(1), 1);
 
   int value = 0;
-  FlakyKey::copiesUntilThrow = 1;
-  REQUIRE_NOTHROW(cache.get(FlakyKey(1), value));
-  FlakyKey::copiesUntilThrow = 0;
+  {
+    const ScopedCopyFailure failCopy(1);
+    REQUIRE_NOTHROW(cache.get(FlakyKey(1), value));
+  }
 
   REQUIRE(cache.get(FlakyKey(1), value));
   REQUIRE(value == 1);

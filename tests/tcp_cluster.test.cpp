@@ -4,6 +4,7 @@
 #include "TcpSocket.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
+#include "raft_test_support.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
 #include "tcp/TcpEndpoint.h"
@@ -17,9 +18,9 @@
 
 #include <array>
 #include <chrono>
-#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,8 @@ using cppcache::raft::TcpTransport;
 using cppcache::storage::CachedKvStore;
 using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvStateMachine;
+using raft_test::makeInMemoryStateMachine;
+using raft_test::waitUntil;
 namespace tcp = cppcache::raft::tcp;
 
 namespace {
@@ -109,23 +112,15 @@ public:
     return std::nullopt;
   }
 
-  void release() { release_.set_value(); }
+  void release() {
+    std::call_once(releaseOnce_, [this] { release_.set_value(); });
+  }
 
 private:
+  std::once_flag releaseOnce_;
   std::promise<void> release_;
   std::shared_future<void> releaseSignal_{release_.get_future()};
 };
-
-bool waitUntil(const std::function<bool()> &condition,
-               std::chrono::milliseconds timeout = 4s) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (condition())
-      return true;
-    std::this_thread::sleep_for(10ms);
-  }
-  return condition();
-}
 
 class TcpCluster {
 public:
@@ -212,9 +207,8 @@ TEST_CASE("TCP endpoint ports require a complete decimal number",
 TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
           "[raft][tcp][integration]") {
   const Endpoint endpoint{"127.0.0.1", availablePort()};
-  RaftNode follower(
-      2, {1}, std::make_shared<MemoryRaftStorage>(),
-      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()));
+  RaftNode follower(2, {1}, std::make_shared<MemoryRaftStorage>(),
+                    makeInMemoryStateMachine());
   TcpTransport receiver(2, endpoint, {});
   receiver.attach(&follower);
   receiver.start();
@@ -283,16 +277,13 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
   RaftNodeOptions options;
   options.electionTimeout = 25ms;
   options.heartbeatInterval = 10s;
-  RaftNode node(
-      1, {2}, storage,
-      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
-      options);
+  RaftNode node(1, {2}, storage, makeInMemoryStateMachine(), options);
   TcpTransport receiver(1, endpoint, {});
   receiver.attach(&node);
   node.setTransport(replication);
   receiver.start();
   node.start();
-  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }));
+  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }, 4s));
 
   const auto beginWrite = [&](std::string key) {
     return std::async(std::launch::async, [&, key = std::move(key)] {
@@ -304,12 +295,17 @@ TEST_CASE("TCP queue bounds requests and discards expired writes",
   // one reaches the log before any of them commits: all KV workers are busy
   // with writes in flight at the same time.
   std::vector<std::future<ClientStatus>> writes;
+  // Open the replication gate before unwinding the client futures.
+  struct ReleaseReplication {
+    PausedReplication &replication;
+    ~ReleaseReplication() { replication.release(); }
+  } release{*replication};
   for (std::size_t worker = 0; worker < TcpTransport::kClientWorkerCount;
        ++worker) {
     writes.push_back(
         beginWrite(worker == 0 ? "first" : "write-" + std::to_string(worker)));
-    REQUIRE(waitUntil(
-        [&] { return storage->load().log.size() >= worker + 2; }));
+    REQUIRE(waitUntil([&] { return storage->load().log.size() >= worker + 2; },
+                      4s));
   }
 
   sockaddr_in address{};
@@ -350,10 +346,8 @@ TEST_CASE("Separate TCP ingress preserves Raft heartbeats under client load",
   const Endpoint raftEndpoint{"127.0.0.1", availablePort()};
   RaftNodeOptions options;
   options.electionTimeout = 75ms;
-  RaftNode node(
-      2, {1}, std::make_shared<MemoryRaftStorage>(),
-      std::make_unique<KvStateMachine>(std::make_unique<InMemoryKvStore>()),
-      options);
+  RaftNode node(2, {1}, std::make_shared<MemoryRaftStorage>(),
+                makeInMemoryStateMachine(), options);
   node.setTransport(std::make_shared<PausedReplication>());
   TcpTransport peerIngress(2, raftEndpoint, {}, 5s);
   peerIngress.attach(&node);
@@ -363,7 +357,7 @@ TEST_CASE("Separate TCP ingress preserves Raft heartbeats under client load",
   clientIngress.attach(&node);
   clientIngress.start(TcpTransport::Traffic::Client);
   node.start();
-  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }));
+  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }, 4s));
 
   TcpKvClient client({clientEndpoint}, 1s);
   REQUIRE(client.put("key", "value", "split-client", 1).status ==
@@ -447,7 +441,7 @@ TEST_CASE("TCP can carry a snapshot at the persistent payload limit",
 TEST_CASE("TCP Raft cluster serves replicated KV operations",
           "[raft][tcp][integration]") {
   TcpCluster cluster;
-  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }, 4s));
   TcpKvClient client(cluster.serverEndpoints(), 1s);
 
   REQUIRE(client.put("key", "a", "tcp-client", 1).status ==
@@ -470,14 +464,15 @@ TEST_CASE("TCP Raft cluster serves replicated KV operations",
 TEST_CASE("TCP client finds the replacement leader after node failure",
           "[raft][tcp][integration]") {
   TcpCluster cluster;
-  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }, 4s));
   TcpKvClient client(cluster.serverEndpoints(), 1s);
   REQUIRE(client.put("key", "before", "tcp-client", 1).status ==
           ClientStatus::Committed);
 
-  const NodeId oldLeader = *cluster.leader();
-  cluster.stopNode(oldLeader);
-  REQUIRE(waitUntil([&] { return cluster.leader(oldLeader).has_value(); }));
+  const auto oldLeader = waitUntil([&] { return cluster.leader(); }, 4s);
+  REQUIRE(oldLeader);
+  cluster.stopNode(*oldLeader);
+  REQUIRE(waitUntil([&] { return cluster.leader(*oldLeader).has_value(); }, 4s));
 
   REQUIRE(client.put("key", "after", "tcp-client", 2).status ==
           ClientStatus::Committed);
@@ -487,13 +482,14 @@ TEST_CASE("TCP client finds the replacement leader after node failure",
 TEST_CASE("TCP client retries until a replacement leader is elected",
           "[raft][tcp][integration]") {
   TcpCluster cluster;
-  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
+  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }, 4s));
   TcpKvClient client(cluster.serverEndpoints(), 3s);
   REQUIRE(client.put("key", "before", "tcp-client", 1).status ==
           ClientStatus::Committed);
 
-  const NodeId oldLeader = *cluster.leader();
-  cluster.stopNode(oldLeader);
+  const auto oldLeader = waitUntil([&] { return cluster.leader(); }, 4s);
+  REQUIRE(oldLeader);
+  cluster.stopNode(*oldLeader);
 
   // No wait for a new leader: the client itself must retry through the
   // election.
@@ -526,11 +522,12 @@ TEST_CASE("TCP client shares a deadline across silent endpoints",
 TEST_CASE("TCP client tries a later leader after a silent endpoint",
           "[raft][tcp][integration]") {
   TcpCluster cluster;
-  REQUIRE(waitUntil([&] { return cluster.leader().has_value(); }));
   const LoopbackSocket listener;
   REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);
+  const auto leader = waitUntil([&] { return cluster.leader(); }, 4s);
+  REQUIRE(leader);
   TcpKvClient client(
-      {{"127.0.0.1", listener.port()}, cluster.endpoints.at(*cluster.leader())},
+      {{"127.0.0.1", listener.port()}, cluster.endpoints.at(*leader)},
       1s);
 
   CHECK(client.put("key", "value", "tcp-client", 1).status ==

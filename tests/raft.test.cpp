@@ -90,7 +90,9 @@ TEST_CASE("Raft commits an entry only after majority replication",
   RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
   elect(leader, follower, 2);
 
-  REQUIRE(leader.append(command("value"))->index == 2);
+  const auto appended = leader.append(command("value"));
+  REQUIRE(appended);
+  REQUIRE(appended->index == 2);
   REQUIRE(leader.commitIndex() == 0);
 
   auto request = leader.makeAppendEntries(2);
@@ -242,8 +244,8 @@ TEST_CASE("Raft splits AppendEntries into bounded batches",
   REQUIRE_FALSE(response.success);
   leader.recordAppendEntriesResponse(2, *firstProbe, response);
 
-  std::size_t batches = 0;
-  while (follower.lastLogIndex() < lastIndex) {
+  for (std::size_t batch = 0; batch < 2; ++batch) {
+    REQUIRE(follower.lastLogIndex() < lastIndex);
     const auto request = leader.makeAppendEntries(2);
     REQUIRE(request);
     REQUIRE(!request->entries.empty());
@@ -251,9 +253,8 @@ TEST_CASE("Raft splits AppendEntries into bounded batches",
     response = follower.handleAppendEntries(*request);
     REQUIRE(response.success);
     leader.recordAppendEntriesResponse(2, *request, response);
-    ++batches;
   }
-  REQUIRE(batches == 2);
+  REQUIRE(follower.lastLogIndex() == lastIndex);
   REQUIRE(leader.commitIndex() == lastIndex);
 }
 
@@ -275,12 +276,14 @@ TEST_CASE("Raft AppendEntries batches respect the byte budget",
 
   // The no-op fits, then the oversized entry would exceed the budget.
   auto request = leader.makeAppendEntries(2);
+  REQUIRE(request);
   REQUIRE(request->entries.size() == 1);
   leader.recordAppendEntriesResponse(2, *request,
                                      follower.handleAppendEntries(*request));
 
   // An entry larger than the whole budget is still sent on its own.
   request = leader.makeAppendEntries(2);
+  REQUIRE(request);
   REQUIRE(request->entries.size() == 1);
   REQUIRE(request->entries.front().command.value.size() == large.size());
 }
@@ -399,8 +402,12 @@ TEST_CASE("Raft compacts and installs snapshots", "[raft][snapshot]") {
   RaftCore source(1, {}, std::make_shared<MemoryRaftStorage>());
   source.startElection();
   REQUIRE(source.role() == Role::Leader);
-  REQUIRE(source.append(command("one", 1))->index == 2);
-  REQUIRE(source.append(command("two", 2))->index == 3);
+  const auto first = source.append(command("one", 1));
+  REQUIRE(first);
+  REQUIRE(first->index == 2);
+  const auto second = source.append(command("two", 2));
+  REQUIRE(second);
+  REQUIRE(second->index == 3);
   REQUIRE(source.takeCommitted().size() == 3);
   source.compact(3, "snapshot-data");
 
@@ -489,7 +496,9 @@ TEST_CASE("Raft replays committed entries after restart",
   {
     RaftCore original(1, {}, storage);
     original.startElection();
-    REQUIRE(original.append(command("durable"))->index == 2);
+    const auto appended = original.append(command("durable"));
+    REQUIRE(appended);
+    REQUIRE(appended->index == 2);
     REQUIRE(original.commitIndex() == 2);
   }
 

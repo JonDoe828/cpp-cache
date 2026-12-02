@@ -225,7 +225,7 @@ TEST_CASE("KV state machine applies deterministic commands",
 TEST_CASE("KV state machine rejects duplicate client requests",
           "[state-machine]") {
   KvStateMachine stateMachine(std::make_unique<InMemoryKvStore>());
-  const KvCommand command{KvOperation::Put, "key", "first", "client-1", 1};
+  const KvCommand command{KvOperation::Append, "key", "first", "client-1", 1};
 
   REQUIRE(stateMachine.apply(command).applied);
   REQUIRE_FALSE(stateMachine.apply(command).applied);
@@ -235,15 +235,15 @@ TEST_CASE("KV state machine rejects duplicate client requests",
 TEST_CASE("KV snapshots preserve data and request deduplication",
           "[state-machine][snapshot]") {
   KvStateMachine source(std::make_unique<InMemoryKvStore>());
-  const KvCommand command{KvOperation::Put, "key", "value", "client-1", 7};
+  const KvCommand command{KvOperation::Append, "key", "value", "client-1", 7};
   REQUIRE(source.apply(command).applied);
 
   const KvSnapshot snapshot = source.snapshot();
   KvStateMachine restored(std::make_unique<InMemoryKvStore>());
   restored.restore(snapshot);
 
-  REQUIRE(restored.get("key") == "value");
   REQUIRE_FALSE(restored.apply(command).applied);
+  REQUIRE(restored.get("key") == "value");
 }
 
 TEST_CASE("KV request deduplication metadata remains bounded",
@@ -302,6 +302,30 @@ TEST_CASE("KV wire codec uses platform-independent big-endian integers",
           std::string("\1\2\3\4\5\6\7\10", 8));
   REQUIRE(cppcache::storage::decodeCommand(encoded).requestId ==
           command.requestId);
+}
+
+TEST_CASE("KV command and snapshot codecs reject ambiguity", "[raft][codec]") {
+  const KvCommand original{KvOperation::Append, std::string("a\0key", 5),
+                           std::string("value\0data", 10), "client", 42};
+  const auto encodedCommand = cppcache::storage::encodeCommand(original);
+  const auto decodedCommand = cppcache::storage::decodeCommand(encodedCommand);
+  REQUIRE(decodedCommand.operation == original.operation);
+  REQUIRE(decodedCommand.key == original.key);
+  REQUIRE(decodedCommand.value == original.value);
+  REQUIRE(decodedCommand.clientId == original.clientId);
+  REQUIRE(decodedCommand.requestId == original.requestId);
+
+  cppcache::storage::KvSnapshot snapshot;
+  snapshot.entries.emplace("key", "value");
+  snapshot.clients.emplace("client",
+                           cppcache::storage::ClientRequestRecord{42, 1});
+  snapshot.lastApplySequence = 1;
+  const auto decodedSnapshot = cppcache::storage::decodeSnapshot(
+      cppcache::storage::encodeSnapshot(snapshot));
+  REQUIRE(decodedSnapshot.entries == snapshot.entries);
+  REQUIRE(decodedSnapshot.clients == snapshot.clients);
+  REQUIRE(decodedSnapshot.lastApplySequence == snapshot.lastApplySequence);
+  REQUIRE_THROWS(cppcache::storage::decodeCommand("truncated"));
 }
 
 TEST_CASE("KV state machine serializes concurrent command application",
