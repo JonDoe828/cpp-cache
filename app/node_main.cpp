@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <iostream>
@@ -27,6 +28,7 @@ using CachePolicy = cppcache::storage::CachedKvStore::Policy;
 using cppcache::raft::Endpoint;
 using cppcache::raft::NodeId;
 using cppcache::raft::TcpTransport;
+using cppcache::storage::KvStateMachine;
 
 struct CachePolicyOption {
   std::string_view name;
@@ -60,6 +62,19 @@ std::string_view cachePolicyName(CachePolicy policy) {
   return "unknown";
 }
 
+void logCachePolicies(const std::vector<CachePolicy> &policies,
+                      const std::vector<CachePolicy> &previous) {
+  for (std::size_t shard = 0; shard < policies.size(); ++shard) {
+    if (!previous.empty() && previous[shard] == policies[shard])
+      continue;
+    std::cout << "active cache policy ";
+    if (policies.size() > 1)
+      std::cout << "for shard " << shard << ": ";
+    std::cout << cachePolicyName(policies[shard]) << '\n';
+  }
+  std::cout.flush();
+}
+
 std::atomic_flag stopRequested{};
 
 void requestStop(int) { stopRequested.test_and_set(std::memory_order_relaxed); }
@@ -81,6 +96,7 @@ struct Configuration {
   std::unordered_map<NodeId, Endpoint> peers;
   std::string dataPath;
   std::size_t cacheCapacity{1024};
+  int cacheShards{4};
   CachePolicyOption cachePolicy{kDefaultCachePolicy};
   std::size_t snapshotThreshold{1000};
 };
@@ -113,6 +129,10 @@ Configuration parseArguments(int argc, char **argv) {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
       configuration.cacheCapacity = parseNumber<std::size_t>(value, option);
+    } else if (option == "--cache-shards") {
+      configuration.cacheShards = parseNumber<int>(value, option);
+      if (configuration.cacheShards < 1)
+        throw std::invalid_argument("--cache-shards must be positive");
     } else if (option == "--cache-policy") {
       configuration.cachePolicy = parseCachePolicy(value);
     } else if (option == "--snapshot-threshold") {
@@ -147,10 +167,15 @@ int main(int argc, char **argv) {
         configuration.dataPath);
     auto cachedStore = std::make_unique<cppcache::storage::CachedKvStore>(
         std::make_unique<cppcache::storage::InMemoryKvStore>(),
-        configuration.cacheCapacity, configuration.cachePolicy.policy);
+        configuration.cacheCapacity, configuration.cachePolicy.policy,
+        configuration.cacheShards);
     const auto *cacheStatus = cachedStore.get();
-    auto stateMachine = std::make_unique<cppcache::storage::KvStateMachine>(
-        std::move(cachedStore));
+    auto activePolicies = cacheStatus->activePolicies();
+    const auto readMode = activePolicies.size() > 1
+                              ? KvStateMachine::ReadMode::Concurrent
+                              : KvStateMachine::ReadMode::Serialized;
+    auto stateMachine =
+        std::make_unique<KvStateMachine>(std::move(cachedStore), readMode);
     cppcache::raft::RaftNodeOptions options;
     options.snapshotThreshold = configuration.snapshotThreshold;
     cppcache::raft::RaftNode node(configuration.id, peerIds, raftStorage,
@@ -187,7 +212,6 @@ int main(int argc, char **argv) {
 
       const bool automatic =
           configuration.cachePolicy.policy == CachePolicy::Auto;
-      auto activePolicy = cacheStatus->activePolicy();
       std::signal(SIGINT, requestStop);
       std::signal(SIGTERM, requestStop);
       transport->start(clientTransport ? TcpTransport::Traffic::Raft
@@ -198,22 +222,21 @@ int main(int argc, char **argv) {
       std::cout << "node " << configuration.id << " listening on "
                 << configuration.listen.host << ':' << configuration.listen.port
                 << '\n'
-                << "cache policy " << configuration.cachePolicy.name << '\n';
+                << "cache policy " << configuration.cachePolicy.name << '\n'
+                << "cache shards " << activePolicies.size() << '\n';
       if (configuration.peerListen)
         std::cout << "Raft peers listening on " << configuration.peerListen->host
                   << ':' << configuration.peerListen->port << '\n';
       if (automatic)
-        std::cout << "active cache policy " << cachePolicyName(activePolicy)
-                  << std::endl;
+        logCachePolicies(activePolicies, {});
       while (!stopRequested.test(std::memory_order_relaxed) &&
              !node.workerFailure()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (automatic) {
-          const auto selectedPolicy = cacheStatus->activePolicy();
-          if (activePolicy != selectedPolicy) {
-            activePolicy = selectedPolicy;
-            std::cout << "active cache policy " << cachePolicyName(activePolicy)
-                      << std::endl;
+          auto selectedPolicies = cacheStatus->activePolicies();
+          if (activePolicies != selectedPolicies) {
+            logCachePolicies(selectedPolicies, activePolicies);
+            activePolicies = std::move(selectedPolicies);
           }
         }
       }

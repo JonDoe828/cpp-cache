@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 
@@ -33,12 +33,16 @@ struct KvSnapshot {
 
 // Replicated state machine applying KvCommands to an IKvStore. It remembers
 // the latest request id per client (up to kMaxTrackedClients) so a repeated
-// request is not applied twice. Thread-safe via one mutex.
+// request is not applied twice.
 class KvStateMachine {
 public:
   static constexpr std::size_t kMaxTrackedClients = 4096;
 
-  explicit KvStateMachine(std::unique_ptr<IKvStore> store);
+  // Concurrent mode requires a store that supports overlapping get() calls.
+  enum class ReadMode { Serialized, Concurrent };
+
+  explicit KvStateMachine(std::unique_ptr<IKvStore> store,
+                          ReadMode readMode = ReadMode::Serialized);
 
   ApplyResult apply(const KvCommand &command);
   std::optional<std::string> get(const std::string &key);
@@ -49,8 +53,9 @@ public:
   void restore(const KvSnapshot &snapshot);
 
 private:
-  mutable std::mutex mutex_;
+  mutable std::shared_mutex mutex_;
   std::unique_ptr<IKvStore> store_;
+  const ReadMode readMode_;
   std::unordered_map<std::string, ClientRequestRecord> clients_;
   std::map<std::uint64_t, std::string> clientsBySequence_;
   std::uint64_t lastApplySequence_{0};

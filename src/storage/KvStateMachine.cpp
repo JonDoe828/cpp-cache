@@ -1,6 +1,7 @@
 #include "storage/KvStateMachine.h"
 
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -25,8 +26,9 @@ indexSnapshotClients(const KvSnapshot &snapshot) {
 
 } // namespace
 
-KvStateMachine::KvStateMachine(std::unique_ptr<IKvStore> store)
-    : store_(std::move(store)) {
+KvStateMachine::KvStateMachine(std::unique_ptr<IKvStore> store,
+                               ReadMode readMode)
+    : store_(std::move(store)), readMode_(readMode) {
   if (!store_)
     throw std::invalid_argument("state machine store must not be null");
 }
@@ -41,7 +43,7 @@ ApplyResult KvStateMachine::apply(const KvCommand &command) {
   if (command.requestId == 0)
     throw std::invalid_argument("request id must be greater than zero");
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   auto requestIt = clients_.find(command.clientId);
   if (requestIt != clients_.end() &&
       command.requestId <= requestIt->second.requestId) {
@@ -95,17 +97,21 @@ ApplyResult KvStateMachine::apply(const KvCommand &command) {
 }
 
 std::optional<std::string> KvStateMachine::get(const std::string &key) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  if (readMode_ == ReadMode::Concurrent) {
+    std::shared_lock lock(mutex_);
+    return store_->get(key);
+  }
+  std::lock_guard lock(mutex_);
   return store_->get(key);
 }
 
 std::size_t KvStateMachine::size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   return store_->size();
 }
 
 KvSnapshot KvStateMachine::snapshot() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   return {store_->snapshot(), clients_, lastApplySequence_};
 }
 
@@ -115,7 +121,7 @@ void KvStateMachine::validateSnapshot(const KvSnapshot &snapshot) {
 
 void KvStateMachine::restore(const KvSnapshot &snapshot) {
   auto clientsBySequence = indexSnapshotClients(snapshot);
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   store_->restore(snapshot.entries);
   clients_ = snapshot.clients;
   clientsBySequence_ = std::move(clientsBySequence);

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "cache/internal/Sharding.h"
 #include "concurrent_test_support.h"
 #include "storage/CachedKvStore.h"
 #include "storage/InMemoryKvStore.h"
@@ -11,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using cppcache::storage::CachedKvStore;
 using cppcache::storage::IKvStore;
@@ -173,6 +175,53 @@ TEST_CASE("cached KV keeps its active policy when all policies tie",
     REQUIRE(store.get("stable") == "value");
 
   REQUIRE(store.activePolicy() == startingPolicy);
+}
+
+TEST_CASE("cached KV selects policies independently by shard",
+          "[storage][cache-policy]") {
+  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 4,
+                      CachePolicy::Auto, 2);
+  REQUIRE(store.activePolicies() ==
+          std::vector{CachePolicy::LruK, CachePolicy::LruK});
+
+  std::vector<std::string> keys;
+  for (int index = 0; index < 128 && keys.size() < 3; ++index) {
+    const auto key = "auto-" + std::to_string(index);
+    if (cppcache::cache::internal::shardIndex(key, 2) == 0)
+      keys.push_back(key);
+  }
+  REQUIRE(keys.size() == 3);
+  for (const auto &key : keys)
+    store.put(key, "value");
+
+  constexpr std::array pattern{0, 0, 1, 1, 1, 2, 2};
+  for (std::size_t read = 0; read < 4'096 - keys.size(); ++read)
+    (void)store.get(keys[pattern[read % pattern.size()]]);
+  CHECK(store.activePolicies() ==
+        std::vector{CachePolicy::Lfu, CachePolicy::LruK});
+}
+
+TEST_CASE("cached KV restores every shard at a bounded capacity",
+          "[storage][cache-policy]") {
+  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2, CachePolicy::Lru,
+                      4);
+  REQUIRE(store.activePolicies().size() == 2);
+  std::array<std::string, 2> keys;
+  for (int index = 0; index < 128; ++index) {
+    const auto key = "restore-" + std::to_string(index);
+    keys[cppcache::cache::internal::shardIndex(key, keys.size())] = key;
+    if (!keys[0].empty() && !keys[1].empty())
+      break;
+  }
+  REQUIRE_FALSE(keys[0].empty());
+  REQUIRE_FALSE(keys[1].empty());
+  store.put(keys[0], "old");
+  store.put(keys[1], "deleted");
+  const IKvStore::Entries replacement{{keys[0], "new"}};
+  store.restore(replacement);
+  CHECK(store.get(keys[0]) == "new");
+  CHECK_FALSE(store.get(keys[1]));
+  CHECK(store.snapshot() == replacement);
 }
 
 TEST_CASE("cached KV writes and restores cannot return stale values",

@@ -4,6 +4,7 @@
 #include "cache/KCachePolicies.h"
 #include "cache/LfuCache.h"
 #include "cache/LruCache.h"
+#include "cache/internal/Sharding.h"
 
 #include <array>
 #include <functional>
@@ -19,15 +20,29 @@ constexpr std::size_t kPolicySampleSize = 4096;
 } // namespace
 
 CachedKvStore::CachedKvStore(std::unique_ptr<IKvStore> backingStore,
-                             std::size_t cacheCapacity, Policy policy)
-    : backingStore_(std::move(backingStore)), capacity_(cacheCapacity),
-      autoSelect_(policy == Policy::Auto && capacity_ != 0),
-      activePolicy_(policy == Policy::Auto ? Policy::LruK : policy),
-      cache_(makeCache<std::string, std::string>(activePolicy_, capacity_)) {
+                             std::size_t cacheCapacity, Policy policy,
+                             int shardCount)
+    : backingStore_(std::move(backingStore)) {
   if (!backingStore_)
     throw std::invalid_argument("backing store must not be null");
-  if (autoSelect_)
-    accessSample_.reserve(kPolicySampleSize);
+
+  const auto count =
+      cache::internal::resolveShardCount(cacheCapacity, shardCount);
+  shards_.reserve(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    shards_.push_back(std::make_unique<Shard>(
+        cache::internal::shardCapacity(cacheCapacity, count, index), policy));
+  }
+}
+
+CachedKvStore::Shard::Shard(std::size_t shardCapacity, Policy configuredPolicy)
+    : capacity(shardCapacity),
+      autoSelect(configuredPolicy == Policy::Auto && capacity != 0),
+      activePolicy(configuredPolicy == Policy::Auto ? Policy::LruK
+                                                    : configuredPolicy),
+      cache(makeCache<std::string, std::string>(activePolicy, capacity)) {
+  if (autoSelect)
+    accessSample.reserve(kPolicySampleSize);
 }
 
 template <typename Key, typename Value>
@@ -62,8 +77,20 @@ CachedKvStore::makeCache(Policy policy, std::size_t capacity) {
   throw std::invalid_argument("unknown cache policy");
 }
 
+std::pair<CachedKvStore::Shard &, std::size_t>
+CachedKvStore::shardFor(const std::string &key) {
+  const auto count = shards_.size();
+  const auto keyHash = count > 1 || shards_.front()->autoSelect
+                           ? std::hash<std::string>{}(key)
+                           : 0;
+  const auto index =
+      count > 1 ? cache::internal::shardIndexForHash(keyHash, count) : 0;
+  return {*shards_[index], keyHash};
+}
+
 std::optional<std::string> CachedKvStore::get(const std::string &key) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto [shard, keyHash] = shardFor(key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
 
   auto result = std::visit(
       [&](auto &cache) -> std::optional<std::string> {
@@ -71,66 +98,99 @@ std::optional<std::string> CachedKvStore::get(const std::string &key) {
         if (cache.get(key, value))
           return value;
 
-        auto storedValue = backingStore_->get(key);
+        std::optional<std::string> storedValue;
+        {
+          std::lock_guard<std::mutex> backingLock(backingMutex_);
+          storedValue = backingStore_->get(key);
+        }
         if (storedValue)
           cache.put(key, *storedValue);
         return storedValue;
       },
-      *cache_);
+      *shard.cache);
   if (result)
-    recordAccess(AccessKind::Read, key);
+    shard.recordAccess(AccessKind::Read, keyHash);
   return result;
 }
 
 void CachedKvStore::put(const std::string &key, const std::string &value) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  auto [shard, keyHash] = shardFor(key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
   std::visit(
       [&](auto &cache) {
         // Invalidate first: either put below can throw.
         cache.remove(key);
-        backingStore_->put(key, value);
+        {
+          std::lock_guard<std::mutex> backingLock(backingMutex_);
+          backingStore_->put(key, value);
+        }
         cache.put(key, value);
       },
-      *cache_);
-  recordAccess(AccessKind::Write, key);
+      *shard.cache);
+  shard.recordAccess(AccessKind::Write, keyHash);
 }
 
 bool CachedKvStore::erase(const std::string &key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::visit([&](auto &cache) { cache.remove(key); }, *cache_);
-  const bool erased = backingStore_->erase(key);
-  recordAccess(AccessKind::Erase, key);
+  auto [shard, keyHash] = shardFor(key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  std::visit([&](auto &cache) { cache.remove(key); }, *shard.cache);
+  bool erased;
+  {
+    std::lock_guard<std::mutex> backingLock(backingMutex_);
+    erased = backingStore_->erase(key);
+  }
+  shard.recordAccess(AccessKind::Erase, keyHash);
   return erased;
 }
 
 std::size_t CachedKvStore::size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(backingMutex_);
   return backingStore_->size();
 }
 
 IKvStore::Entries CachedKvStore::snapshot() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(backingMutex_);
   return backingStore_->snapshot();
 }
 
 void CachedKvStore::restore(const Entries &entries) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::visit([](auto &cache) { cache.purge(); }, *cache_);
-  accessSample_.clear();
+  // Lock shards in index order before the backing store so every in-flight
+  // read-through fill finishes before invalidation and restore.
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(shards_.size());
+  for (const auto &shard : shards_)
+    locks.emplace_back(shard->mutex);
+
+  std::lock_guard<std::mutex> backingLock(backingMutex_);
+  for (const auto &shard : shards_) {
+    std::visit([](auto &cache) { cache.purge(); }, *shard->cache);
+    shard->accessSample.clear();
+  }
   backingStore_->restore(entries);
 }
 
 CachedKvStore::Policy CachedKvStore::activePolicy() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return activePolicy_;
+  const auto &shard = *shards_.front();
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  return shard.activePolicy;
 }
 
-void CachedKvStore::recordAccess(AccessKind kind, const std::string &key) {
-  if (!autoSelect_)
+std::vector<CachedKvStore::Policy> CachedKvStore::activePolicies() const {
+  std::vector<Policy> policies;
+  policies.reserve(shards_.size());
+  for (const auto &shard : shards_) {
+    std::lock_guard<std::mutex> lock(shard->mutex);
+    policies.push_back(shard->activePolicy);
+  }
+  return policies;
+}
+
+void CachedKvStore::Shard::recordAccess(AccessKind kind, std::size_t keyHash) {
+  if (!autoSelect)
     return;
-  if (accessSample_.size() < kPolicySampleSize)
-    accessSample_.push_back({std::hash<std::string>{}(key), kind});
-  if (kind != AccessKind::Read || accessSample_.size() < kPolicySampleSize)
+  if (accessSample.size() < kPolicySampleSize)
+    accessSample.push_back({keyHash, kind});
+  if (kind != AccessKind::Read || accessSample.size() < kPolicySampleSize)
     return;
 
   try {
@@ -139,16 +199,16 @@ void CachedKvStore::recordAccess(AccessKind kind, const std::string &key) {
     // Sampling is optional. The current cache stays available if replay
     // or constructing the replacement exhausts memory.
   }
-  accessSample_.clear();
+  accessSample.clear();
 }
 
-void CachedKvStore::selectPolicy() {
+void CachedKvStore::Shard::selectPolicy() {
   constexpr std::array candidates{Policy::Lru,  Policy::Lfu,  Policy::Arc,
                                   Policy::LruK, Policy::LfuK, Policy::ArcK};
-  Policy bestPolicy = activePolicy_;
-  std::size_t bestHits = replayHits(activePolicy_);
+  Policy bestPolicy = activePolicy;
+  std::size_t bestHits = replayHits(activePolicy);
   for (const Policy policy : candidates) {
-    if (policy == activePolicy_)
+    if (policy == activePolicy)
       continue;
     const auto hits = replayHits(policy);
     if (hits > bestHits) {
@@ -156,19 +216,19 @@ void CachedKvStore::selectPolicy() {
       bestPolicy = policy;
     }
   }
-  if (bestPolicy == activePolicy_)
+  if (bestPolicy == activePolicy)
     return;
-  cache_ = makeCache<std::string, std::string>(bestPolicy, capacity_);
-  activePolicy_ = bestPolicy;
+  cache = makeCache<std::string, std::string>(bestPolicy, capacity);
+  activePolicy = bestPolicy;
 }
 
-std::size_t CachedKvStore::replayHits(Policy policy) const {
+std::size_t CachedKvStore::Shard::replayHits(Policy policy) const {
   // Use key hashes and dummy values to keep trials independent of KV data.
-  auto trial = makeCache<std::size_t, bool>(policy, capacity_);
+  auto trial = makeCache<std::size_t, bool>(policy, capacity);
   return std::visit(
       [&](auto &cache) {
         std::size_t hits = 0;
-        for (const auto &[key, kind] : accessSample_) {
+        for (const auto &[key, kind] : accessSample) {
           switch (kind) {
           case AccessKind::Read: {
             bool value;

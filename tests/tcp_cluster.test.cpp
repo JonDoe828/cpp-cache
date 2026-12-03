@@ -2,6 +2,7 @@
 
 #include "TcpProtocol.h"
 #include "TcpSocket.h"
+#include "cache/internal/Sharding.h"
 #include "raft/InProcessTransport.h"
 #include "raft/MemoryRaftStorage.h"
 #include "raft/RaftNode.h"
@@ -25,23 +26,28 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
 using cppcache::raft::ClientStatus;
 using cppcache::raft::Endpoint;
+using cppcache::raft::InProcessTransport;
 using cppcache::raft::MemoryRaftStorage;
 using cppcache::raft::NodeId;
 using cppcache::raft::RaftNode;
 using cppcache::raft::RaftNodeOptions;
+using cppcache::raft::ReadResult;
 using cppcache::raft::Role;
 using cppcache::raft::TcpKvClient;
 using cppcache::raft::TcpTransport;
 using cppcache::storage::CachedKvStore;
+using cppcache::storage::IKvStore;
 using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvStateMachine;
 using raft_test::makeInMemoryStateMachine;
@@ -142,6 +148,39 @@ private:
   std::once_flag releaseOnce_;
   std::promise<void> release_;
   std::shared_future<void> releaseSignal_{release_.get_future()};
+};
+
+class PausedBackingRead final : public IKvStore {
+public:
+  explicit PausedBackingRead(std::string key) : pausedKey_(std::move(key)) {}
+
+  std::optional<std::string> get(const std::string &key) override {
+    std::lock_guard<std::mutex> lock(readMutex_);
+    if (key == pausedKey_ && !paused_) {
+      paused_ = true;
+      entered.release();
+      if (!resume.try_acquire_for(5s))
+        throw std::runtime_error("timed out waiting to resume backing read");
+    }
+    return store_.get(key);
+  }
+
+  void put(const std::string &key, const std::string &value) override {
+    store_.put(key, value);
+  }
+  bool erase(const std::string &key) override { return store_.erase(key); }
+  std::size_t size() const override { return store_.size(); }
+  Entries snapshot() const override { return store_.snapshot(); }
+  void restore(const Entries &entries) override { store_.restore(entries); }
+
+  std::binary_semaphore entered{0};
+  std::binary_semaphore resume{0};
+
+private:
+  const std::string pausedKey_;
+  std::mutex readMutex_;
+  bool paused_{false};
+  InMemoryKvStore store_;
 };
 
 class TcpCluster {
@@ -541,6 +580,68 @@ TEST_CASE("TCP Raft cluster serves replicated KV operations",
   const auto missing = client.get("key");
   REQUIRE(missing.status == ClientStatus::Committed);
   REQUIRE_FALSE(missing.value);
+}
+
+TEST_CASE("TCP GET hits another cache shard during a paused miss",
+          "[raft][tcp][integration][cache]") {
+  constexpr int shards = 2;
+  const std::string missKey = "cache-miss";
+  const auto missShard = cppcache::cache::internal::shardIndex(missKey, shards);
+  std::string hitKey;
+  for (int suffix = 0; suffix < 64; ++suffix) {
+    auto candidate = "cache-hit-" + std::to_string(suffix);
+    if (cppcache::cache::internal::shardIndex(candidate, shards) != missShard) {
+      hitKey = std::move(candidate);
+      break;
+    }
+  }
+  REQUIRE_FALSE(hitKey.empty());
+
+  auto backingStore = std::make_unique<PausedBackingRead>(missKey);
+  auto &backing = *backingStore;
+  backing.put(missKey, "cold value");
+  auto cache = std::make_unique<CachedKvStore>(
+      std::move(backingStore), 4, CachedKvStore::Policy::Lru, shards);
+  auto stateMachine = std::make_unique<KvStateMachine>(
+      std::move(cache), KvStateMachine::ReadMode::Concurrent);
+  const RaftNodeOptions options{25ms, 10ms, 2ms, 0};
+  RaftNode node(1, {}, std::make_shared<MemoryRaftStorage>(),
+                std::move(stateMachine), options);
+  node.setTransport(std::make_shared<InProcessTransport>());
+  const Endpoint endpoint{"127.0.0.1", availablePort()};
+  TcpTransport receiver(1, endpoint, {});
+  receiver.attach(&node);
+  receiver.start(TcpTransport::Traffic::Client);
+  node.start();
+  REQUIRE(waitUntil([&] { return node.role() == Role::Leader; }, 4s));
+
+  TcpKvClient writer({endpoint}, 2s);
+  REQUIRE(writer.put(hitKey, "warm value", "cache-read-test", 1).status ==
+          ClientStatus::Committed);
+  std::future<ReadResult> miss;
+  std::future<ReadResult> hit;
+  {
+    struct ResumeBackingRead {
+      PausedBackingRead &backing;
+      ~ResumeBackingRead() { backing.resume.release(); }
+    } release{backing};
+    miss = std::async(std::launch::async, [&] {
+      return TcpKvClient({endpoint}, 4s).get(missKey);
+    });
+    REQUIRE(backing.entered.try_acquire_for(2s));
+    hit = std::async(std::launch::async, [&] {
+      return TcpKvClient({endpoint}, 4s).get(hitKey);
+    });
+    // The miss still holds the backing store's single read lock here.
+    REQUIRE(hit.wait_for(1s) == std::future_status::ready);
+    const auto result = hit.get();
+    CHECK(result.status == ClientStatus::Committed);
+    CHECK(result.value == "warm value");
+    CHECK(miss.wait_for(0ms) == std::future_status::timeout);
+  }
+  const auto result = miss.get();
+  CHECK(result.status == ClientStatus::Committed);
+  CHECK(result.value == "cold value");
 }
 
 TEST_CASE("TCP client finds the replacement leader after node failure",

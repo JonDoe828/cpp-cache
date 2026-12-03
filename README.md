@@ -41,6 +41,8 @@ cache.put("key", "value");
 `ArcCache`, `LfuCache`, `LruKCache`, `ShardedLruCache`, and
 `ShardedLfuCache` follow the same naming and include layout.
 `cache/KCachePolicies.h` provides `LfuKCache` and `ArcKCache`.
+`cache/ShardedCache.h` provides a generic sharding wrapper for all six policies.
+For policies with extra settings, its factory receives each shard's capacity.
 Public headers sit directly under `include/cache/`. The `internal/` directory
 contains shared implementation headers used by the cache policies.
 Projects that use this repository through `add_subdirectory` can link the
@@ -74,17 +76,18 @@ flowchart LR
     Apply -->|apply in order| StateMachine[KvStateMachine]
     StateMachine --> CachedStore[CachedKvStore]
     CachedStore -->|authoritative data| MemoryStore[InMemoryKvStore]
-    CachedStore -->|local acceleration| Cache[Selected cache policy]
+    CachedStore -->|hash key| Cache[Local cache shards]
 ```
 
 - `InMemoryKvStore` provides a thread-safe in-memory authoritative store.
 - `CachedKvStore` adds a bounded local cache in front of any `IKvStore`. Cache
-  misses read from the backing store. Writes, deletes, and restores invalidate
-  cached values. Nodes select a cache policy from their own workload by
-  default. The measurements below use LRU with an in-memory backing store.
+  hits on different shards can run in parallel. The shard lock covers both
+  a miss and its refill, as well as cache invalidation and a backing write for
+  that shard. A snapshot restore clears all cache shards.
 - `KvStateMachine` applies deterministic put, append, and erase commands,
   rejects duplicate client requests within a bounded client window, and
-  snapshots both data and deduplication state.
+  snapshots both data and deduplication state. The node permits overlapping
+  local GETs with a multi-shard cache and keeps writes and recovery exclusive.
 - `RaftCore` implements elections, log consistency, majority commit, conflict
   repair, persistence, and snapshot compaction/installation.
 - `RaftNode` requests votes and replicates logs independently to each peer,
@@ -439,14 +442,17 @@ ThreadSanitizer, and AddressSanitizer builds as three separate jobs.
 
 ### Local Verification
 
-The latest local WSL2 run on 2026-11-29 passed the full CTest suite in each
+The local WSL2 run on 2026-12-03 passed the full CTest suite in each
 configuration.
 
 | Configuration | Compiler | Passed |
 | --- | --- | ---: |
-| Release | GCC 13.3.0 | 111/111 |
-| Debug with ASan/UBSan | Clang 18.1.3 | 111/111 |
-| Debug with TSan | GCC 13.3.0 | 111/111 |
+| Debug | Clang 18.1.3 | 143/143 |
+| Debug with ASan/UBSan | GCC 13.3.0 | 143/143 |
+| Debug with TSan | GCC 13.3.0 | 143/143 |
+
+The TCP integration test pauses a read during a cache miss and verifies that
+a hit on another shard of the same leader can return before the miss resumes.
 
 The parallel replication regression holds one follower's AppendEntries
 request open while the leader commits through the other follower. It checks
@@ -552,7 +558,8 @@ the selector keeps the original policies as candidates.
 A single-threaded timing check on WSL2 with GCC 13.3.0 in Release mode used
 8,192 preloaded one-byte values, uniform key selection, and a main capacity
 of 1,024. Each mode ran 24 groups of 4,096 reads. Auto replays all six
-policies while holding the local store lock on the read that fills a sample.
+policies while holding the cache shard's lock on the read that fills a sample.
+This check used one shard.
 
 | Mode | Other reads (median) | Every 4,096th read (median) | Every 4,096th read (max) |
 | --- | ---: | ---: | ---: |
@@ -561,19 +568,23 @@ policies while holding the local store lock on the read that fills a sample.
 
 ## Run a Three-Node Cluster
 
-Each node defaults to `--cache-policy auto` and starts with LRU-K. It collects
-4,096 operations per sample, counting reads that find a value, writes, and
-deletes. It evaluates LRU, LFU, ARC, LRU-K, LFU-K, and ARC-K on the read that
-fills the sample or the next read that finds a value.
-A node switches only when another policy earns more read hits in the replay.
-Ties keep the active policy. A newly selected cache warms up as requests arrive.
-Each node logs its active policy and replicates the same KV data.
+Each node defaults to `--cache-shards 4` and splits its total `--cache-capacity`
+across the local shards. A key always routes to the same shard. With a positive
+capacity, the effective shard count is capped at that capacity. Use
+`--cache-shards 1` for a single-shard comparison. Capacity zero disables
+caching. Every node still replicates the complete KV data set.
+
+The default `--cache-policy auto` starts each shard with LRU-K. Each shard
+collects 4,096 operations per sample, counting reads that find a value, writes,
+and deletes. It replays LRU, LFU, ARC, LRU-K, LFU-K, and ARC-K on the read that
+fills the sample or the next read that finds a value. A shard switches only
+when another policy earns more read hits. Ties keep the active policy. The
+node logs the effective shard count and each shard's active policy.
 
 Use `--cache-policy lru`, `lfu`, `arc`, `lru-k`, `lfu-k`, or `arc-k` to pin
-one policy for the life of the node process. LFU uses the library's default
-aging threshold. The three K variants share an admission rule. They hold
-candidate keys and values in a history bounded by `--cache-capacity` and
-move a candidate into the main cache on its second access.
+one policy across the node's shards. LFU uses the library's default aging
+threshold. The three K variants keep a candidate history bounded by each
+shard's capacity and admit a candidate on its second access.
 
 Start each command in a separate terminal. `--listen` accepts client RPCs and
 `--peer-listen` accepts Raft RPCs. Each `--peer` points to that member's Raft

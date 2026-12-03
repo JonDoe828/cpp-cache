@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include "cache/internal/Sharding.h"
+#include "cache/ShardedCache.h"
 
 #include <algorithm>
 #include <concepts>
@@ -262,54 +262,18 @@ private:
   std::unordered_map<std::size_t, FrequencyList> frequencyBuckets_;
 };
 
-// LFU cache split into independent shards to reduce lock contention. A key
-// always maps to the same shard, and only that shard's mutex is taken. get and
-// put have the same cost as LfuCache.
+// LFU cache split into independent shards to reduce lock contention.
 template <typename Key, typename Value>
-class ShardedLfuCache : public ICachePolicy<Key, Value> {
+class ShardedLfuCache : public ShardedCache<Key, Value, LfuCache<Key, Value>> {
 public:
-  // Capacity is divided as evenly as possible across the shards. A
-  // non-positive `shardCount` selects the hardware concurrency.
   ShardedLfuCache(
       std::size_t capacity, int shardCount,
-      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum) {
-    const auto count = internal::resolveShardCount(capacity, shardCount);
-    const std::size_t baseSize = capacity / count;
-    const std::size_t remainder = capacity % count;
-
-    for (std::size_t i = 0; i < count; ++i) {
-      const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
-      shards_.emplace_back(
-          std::make_unique<LfuCache<Key, Value>>(shardSize, maxAverageNum));
-    }
-  }
-
-  void put(const Key &key, const Value &value) override {
-    shardFor(key).put(key, value);
-  }
-
-  bool get(const Key &key, Value &value) override {
-    return shardFor(key).get(key, value);
-  }
-
-  Value get(const Key &key) override {
-    Value value{};
-    (void)get(key, value);
-    return value;
-  }
-
-  // Removes every entry from every shard.
-  void purge() {
-    for (auto &shard : shards_)
-      shard->purge();
-  }
-
-private:
-  LfuCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[internal::shardIndex(key, shards_.size())];
-  }
-
-  std::vector<std::unique_ptr<LfuCache<Key, Value>>> shards_;
+      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
+      : ShardedCache<Key, Value, LfuCache<Key, Value>>(
+            capacity, shardCount, [maxAverageNum](std::size_t localCapacity) {
+              return std::make_unique<LfuCache<Key, Value>>(localCapacity,
+                                                           maxAverageNum);
+            }) {}
 };
 
 } // namespace cppcache::cache

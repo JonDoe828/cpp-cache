@@ -1,17 +1,15 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
+#include "cache/ShardedCache.h"
 #include "cache/internal/KAdmissionCache.h"
-#include "cache/internal/Sharding.h"
 
 #include <concepts>
 #include <cstddef>
 #include <list>
-#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace cppcache::cache {
 
@@ -139,44 +137,12 @@ public:
                                   LruCache>::KAdmissionCache;
 };
 
-// LRU cache split into independent shards to reduce lock contention. A key
-// always maps to the same shard, and only that shard's mutex is taken. get and
-// put are O(1).
+// LRU cache split into independent shards to reduce lock contention.
 template <typename Key, typename Value>
-class ShardedLruCache : public ICachePolicy<Key, Value> {
+class ShardedLruCache : public ShardedCache<Key, Value, LruCache<Key, Value>> {
 public:
-  // Capacity is divided as evenly as possible across the shards. A
-  // non-positive `shardCount` selects the hardware concurrency.
-  ShardedLruCache(std::size_t capacity, int shardCount) {
-    const auto count = internal::resolveShardCount(capacity, shardCount);
-    const std::size_t baseSize = capacity / count;
-    const std::size_t remainder = capacity % count;
-    for (std::size_t i = 0; i < count; ++i) {
-      const std::size_t shardSize = baseSize + (i < remainder ? 1 : 0);
-      shards_.emplace_back(std::make_unique<LruCache<Key, Value>>(shardSize));
-    }
-  }
-
-  void put(const Key &key, const Value &value) override {
-    shardFor(key).put(key, value);
-  }
-
-  bool get(const Key &key, Value &value) override {
-    return shardFor(key).get(key, value);
-  }
-
-  Value get(const Key &key) override {
-    Value value{};
-    (void)get(key, value);
-    return value;
-  }
-
-private:
-  LruCache<Key, Value> &shardFor(const Key &key) {
-    return *shards_[internal::shardIndex(key, shards_.size())];
-  }
-
-  std::vector<std::unique_ptr<LruCache<Key, Value>>> shards_;
+  ShardedLruCache(std::size_t capacity, int shardCount)
+      : ShardedCache<Key, Value, LruCache<Key, Value>>(capacity, shardCount) {}
 };
 
 } // namespace cppcache::cache

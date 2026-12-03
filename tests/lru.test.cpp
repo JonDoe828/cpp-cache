@@ -1,10 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
+#include <functional>
+#include <memory>
 #include <new>
 #include <random>
 #include <string>
+#include <type_traits>
 
+#include "cache/KCachePolicies.h"
 #include "cache/LruCache.h"
+#include "cache/ShardedCache.h"
 #include "cache_test_support.h"
 
 using cppcache::cache::ICachePolicy;
@@ -331,6 +337,72 @@ TEST_CASE("Sharded LRU: non-positive shard count has a safe fallback",
   std::string value;
   REQUIRE(cache.get(1, value));
   REQUIRE(value == "a");
+}
+
+namespace {
+
+struct ShardKey {
+  std::size_t value;
+  bool operator==(const ShardKey &) const = default;
+};
+
+} // namespace
+
+template <> struct std::hash<ShardKey> {
+  std::size_t operator()(const ShardKey &key) const noexcept { return key.value; }
+};
+
+namespace {
+
+template <typename Policy> void checkShardedPolicy(const char *name) {
+  CAPTURE(name);
+  cppcache::cache::ShardedCache<ShardKey, int, Policy> cache(
+      5, 2, [](std::size_t capacity) {
+        if constexpr (std::is_constructible_v<Policy, std::size_t>)
+          return std::make_unique<Policy>(capacity);
+        else
+          return std::make_unique<Policy>(capacity, capacity, 2);
+      });
+  const auto admit = [&](std::size_t key, int value) {
+    cache.put({key}, value);
+    REQUIRE(cache.get({key}) == value);
+  };
+
+  // The even shard gets three slots and the odd shard gets two.
+  admit(2, 20);
+  admit(4, 40);
+  admit(6, 60);
+  admit(1, 10);
+  admit(3, 30);
+  REQUIRE(cache.get({1}) == 10);
+  admit(5, 50);
+  CHECK(cache.get({3}) == 0);
+  CHECK(cache.get({2}) == 20);
+  CHECK(cache.get({4}) == 40);
+  CHECK(cache.get({6}) == 60);
+
+  cache.remove({1});
+  CHECK(cache.get({1}) == 0);
+  CHECK(cache.get({5}) == 50);
+  cache.put({7}, 70);
+  cache.remove({7});
+  CHECK(cache.get({7}) == 0);
+  cache.put({7}, 70);
+  cache.purge();
+  for (const std::size_t key : {2, 4, 5, 6, 7})
+    CHECK(cache.get({key}) == 0);
+}
+
+} // namespace
+
+TEST_CASE("Sharded cache isolates eviction and invalidation",
+          "[cache][sharding]") {
+  checkShardedPolicy<LruCache<ShardKey, int>>("LRU");
+  checkShardedPolicy<cppcache::cache::LfuCache<ShardKey, int>>("LFU");
+  checkShardedPolicy<cppcache::cache::ArcCache<ShardKey, int>>("ARC");
+  checkShardedPolicy<LruKCache<ShardKey, int>>("LRU-K");
+  checkShardedPolicy<cppcache::cache::LfuKCache<ShardKey, int>>("LFU-K");
+  checkShardedPolicy<cppcache::cache::ArcKCache<ShardKey, int>>("ARC-K");
 }
 
 TEST_CASE("LRU: failed insertion leaves no orphan list node", "[lru]") {

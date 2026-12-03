@@ -6,21 +6,24 @@
 #include "cache/LruCache.h"
 #include "storage/IKvStore.h"
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace cppcache::storage {
 
-// IKvStore decorator with a local cache in front of a backing store. One
-// mutex covers updates to both layers.
+// IKvStore decorator with a sharded local cache in front of a backing store.
+// Each shard serializes updates and read-through fills for its keys.
 class CachedKvStore final : public IKvStore {
 public:
   enum class Policy { Lru, Lfu, Arc, LruK, Auto, LfuK, ArcK };
 
   CachedKvStore(std::unique_ptr<IKvStore> backingStore,
-                std::size_t cacheCapacity, Policy policy = Policy::Lru);
+                std::size_t cacheCapacity, Policy policy = Policy::Lru,
+                int shardCount = 1);
 
   std::optional<std::string> get(const std::string &key) override;
   void put(const std::string &key, const std::string &value) override;
@@ -29,7 +32,9 @@ public:
 
   Entries snapshot() const override;
   void restore(const Entries &entries) override;
+  // In a sharded store this reports the first shard's policy.
   Policy activePolicy() const;
+  std::vector<Policy> activePolicies() const;
 
 private:
   template <typename Key, typename Value>
@@ -48,17 +53,28 @@ private:
     AccessKind kind;
   };
 
-  void recordAccess(AccessKind kind, const std::string &key);
-  void selectPolicy();
-  std::size_t replayHits(Policy policy) const;
+  struct Shard {
+    Shard(std::size_t shardCapacity, Policy configuredPolicy);
+    void recordAccess(AccessKind kind, std::size_t keyHash);
 
-  mutable std::mutex mutex_;
+    mutable std::mutex mutex;
+    const std::size_t capacity;
+    const bool autoSelect;
+    Policy activePolicy;
+    std::unique_ptr<Cache<std::string, std::string>> cache;
+    std::vector<CacheAccess> accessSample;
+
+  private:
+    void selectPolicy();
+    std::size_t replayHits(Policy policy) const;
+  };
+
+  std::pair<Shard &, std::size_t> shardFor(const std::string &key);
+
+  // Take shard locks before this lock when an operation needs both.
+  mutable std::mutex backingMutex_;
   std::unique_ptr<IKvStore> backingStore_;
-  const std::size_t capacity_;
-  const bool autoSelect_;
-  Policy activePolicy_;
-  std::unique_ptr<Cache<std::string, std::string>> cache_;
-  std::vector<CacheAccess> accessSample_;
+  std::vector<std::unique_ptr<Shard>> shards_;
 };
 
 } // namespace cppcache::storage
