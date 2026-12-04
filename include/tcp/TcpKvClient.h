@@ -1,6 +1,6 @@
 #pragma once
 
-#include "raft/RaftNode.h"
+#include "raft/RaftTypes.h"
 #include "tcp/TcpEndpoint.h"
 
 #include <chrono>

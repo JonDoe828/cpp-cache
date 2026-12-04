@@ -1,9 +1,5 @@
 #pragma once
 
-#include "cache/ArcCache.h"
-#include "cache/KCachePolicies.h"
-#include "cache/LfuCache.h"
-#include "cache/LruCache.h"
 #include "storage/IKvStore.h"
 
 #include <array>
@@ -12,7 +8,6 @@
 #include <mutex>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace cppcache::storage {
@@ -38,6 +33,7 @@ public:
   CachedKvStore(std::unique_ptr<IKvStore> backingStore,
                 std::size_t cacheCapacity, Policy policy = Policy::Lru,
                 int shardCount = 1);
+  ~CachedKvStore() override;
 
   std::optional<std::string> get(const std::string &key) override;
   void put(const std::string &key, const std::string &value) override;
@@ -51,37 +47,7 @@ public:
   std::vector<Policy> activePolicies() const;
 
 private:
-  template <typename Key, typename Value>
-  using Cache =
-      std::variant<cache::LruCache<Key, Value>, cache::LfuCache<Key, Value>,
-                   cache::ArcCache<Key, Value>, cache::LruKCache<Key, Value>,
-                   cache::LfuKCache<Key, Value>, cache::ArcKCache<Key, Value>>;
-
-  template <typename Key, typename Value>
-  static std::unique_ptr<Cache<Key, Value>> makeCache(Policy policy,
-                                                      std::size_t capacity);
-
-  enum class AccessKind { Read, Write, Erase };
-  struct CacheAccess {
-    std::size_t keyHash;
-    AccessKind kind;
-  };
-
-  struct Shard {
-    Shard(std::size_t shardCapacity, Policy configuredPolicy);
-    void recordAccess(AccessKind kind, std::size_t keyHash);
-
-    mutable std::mutex mutex;
-    const std::size_t capacity;
-    const bool autoSelect;
-    Policy activePolicy;
-    std::unique_ptr<Cache<std::string, std::string>> cache;
-    std::vector<CacheAccess> accessSample;
-
-  private:
-    void selectPolicy();
-    std::size_t replayHits(Policy policy) const;
-  };
+  struct Shard;
 
   std::pair<Shard &, std::size_t> shardFor(const std::string &key);
 

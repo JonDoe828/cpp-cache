@@ -13,11 +13,6 @@
 
 namespace cppcache::storage {
 
-struct ApplyResult {
-  bool applied;
-  std::optional<std::string> value;
-};
-
 struct ClientRequestRecord {
   std::uint64_t requestId{0};
   std::uint64_t applySequence{0};

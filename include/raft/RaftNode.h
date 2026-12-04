@@ -2,6 +2,7 @@
 
 #include "raft/IRaftTransport.h"
 #include "raft/RaftCore.h"
+#include "raft/RaftTypes.h"
 #include "storage/KvStateMachine.h"
 
 #include <atomic>
@@ -26,20 +27,6 @@ struct RaftNodeOptions {
   std::chrono::milliseconds heartbeatInterval{50};
   std::chrono::milliseconds tickInterval{10};
   std::size_t snapshotThreshold{1000};
-};
-
-enum class ClientStatus { Committed, NotLeader, Timeout };
-
-struct SubmitResult {
-  ClientStatus status{ClientStatus::Timeout};
-  std::optional<NodeId> leaderId;
-  std::optional<storage::ApplyResult> result;
-};
-
-struct ReadResult {
-  ClientStatus status{ClientStatus::Timeout};
-  std::optional<NodeId> leaderId;
-  std::optional<std::string> value;
 };
 
 // Schedules elections and heartbeats on one worker. Each peer has independent

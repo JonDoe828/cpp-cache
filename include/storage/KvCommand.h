@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace cppcache::storage {
@@ -22,6 +23,11 @@ struct KvCommand {
   constexpr std::size_t stringBytes() const noexcept {
     return key.size() + value.size() + clientId.size();
   }
+};
+
+struct ApplyResult {
+  bool applied;
+  std::optional<std::string> value;
 };
 
 } // namespace cppcache::storage

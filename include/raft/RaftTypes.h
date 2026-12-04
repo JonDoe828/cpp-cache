@@ -19,6 +19,20 @@ inline constexpr std::size_t kMaxSnapshotBytes = 64 * 1024 * 1024;
 
 enum class Role { Follower, Candidate, Leader };
 
+enum class ClientStatus { Committed, NotLeader, Timeout };
+
+struct SubmitResult {
+  ClientStatus status{ClientStatus::Timeout};
+  std::optional<NodeId> leaderId;
+  std::optional<storage::ApplyResult> result;
+};
+
+struct ReadResult {
+  ClientStatus status{ClientStatus::Timeout};
+  std::optional<NodeId> leaderId;
+  std::optional<std::string> value;
+};
+
 struct LogEntry {
   Term term{0};
   storage::KvCommand command{};
