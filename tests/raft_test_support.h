@@ -1,12 +1,15 @@
 #pragma once
 
+#include "raft/MemoryRaftStorage.h"
 #include "storage/InMemoryKvStore.h"
 #include "storage/KvStateMachine.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -40,6 +43,26 @@ inline cppcache::storage::KvCommand put(std::string value,
   return {cppcache::storage::KvOperation::Put, "key", std::move(value),
           "client", requestId};
 }
+
+// Storage whose save() can be switched to fail, simulating a dying disk.
+class SwitchableStorage final : public cppcache::raft::IRaftStorage {
+public:
+  cppcache::raft::PersistedRaftState load() const override {
+    return inner_.load();
+  }
+  void save(const cppcache::raft::PersistedRaftState &state) override {
+    if (fail) {
+      failureObserved.store(true);
+      throw std::runtime_error("injected disk failure");
+    }
+    inner_.save(state);
+  }
+  std::atomic<bool> fail{false};
+  std::atomic<bool> failureObserved{false};
+
+private:
+  cppcache::raft::MemoryRaftStorage inner_;
+};
 
 class TemporaryRaftStateFile {
 public:

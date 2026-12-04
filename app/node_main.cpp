@@ -24,38 +24,32 @@
 
 namespace {
 
-using CachePolicy = cppcache::storage::CachedKvStore::Policy;
 using cppcache::raft::Endpoint;
 using cppcache::raft::NodeId;
 using cppcache::raft::TcpTransport;
+using cppcache::storage::CachedKvStore;
 using cppcache::storage::KvStateMachine;
+using CachePolicy = CachedKvStore::Policy;
 
-struct CachePolicyOption {
-  std::string_view name;
-  CachePolicy policy;
-};
-
-constexpr CachePolicyOption kDefaultCachePolicy{"auto", CachePolicy::Auto};
-constexpr CachePolicyOption kCachePolicies[]{kDefaultCachePolicy,
-                                             {"lru", CachePolicy::Lru},
-                                             {"lfu", CachePolicy::Lfu},
-                                             {"arc", CachePolicy::Arc},
-                                             {"lru-k", CachePolicy::LruK},
-                                             {"lfu-k", CachePolicy::LfuK},
-                                             {"arc-k", CachePolicy::ArcK}};
-
-CachePolicyOption parseCachePolicy(std::string_view value) {
-  for (const auto &option : kCachePolicies) {
+CachePolicy parseCachePolicy(std::string_view value) {
+  const auto &options = CachedKvStore::kPolicyOptions;
+  for (const auto &option : options) {
     if (value == option.name)
-      return option;
+      return option.policy;
   }
-  throw std::invalid_argument(
-      "invalid --cache-policy '" + std::string(value) +
-      "' (expected auto, lru, lfu, arc, lru-k, lfu-k, or arc-k)");
+
+  std::string error =
+      "invalid --cache-policy '" + std::string(value) + "' (expected ";
+  for (std::size_t index = 0; index < options.size(); ++index) {
+    if (index != 0)
+      error += index + 1 == options.size() ? ", or " : ", ";
+    error += options[index].name;
+  }
+  throw std::invalid_argument(error + ')');
 }
 
 std::string_view cachePolicyName(CachePolicy policy) {
-  for (const auto &option : kCachePolicies) {
+  for (const auto &option : CachedKvStore::kPolicyOptions) {
     if (policy == option.policy)
       return option.name;
   }
@@ -97,7 +91,7 @@ struct Configuration {
   std::string dataPath;
   std::size_t cacheCapacity{1024};
   int cacheShards{4};
-  CachePolicyOption cachePolicy{kDefaultCachePolicy};
+  CachePolicy cachePolicy{CachePolicy::Auto};
   std::size_t snapshotThreshold{1000};
 };
 
@@ -165,9 +159,9 @@ int main(int argc, char **argv) {
 
     auto raftStorage = std::make_shared<cppcache::raft::FileRaftStorage>(
         configuration.dataPath);
-    auto cachedStore = std::make_unique<cppcache::storage::CachedKvStore>(
+    auto cachedStore = std::make_unique<CachedKvStore>(
         std::make_unique<cppcache::storage::InMemoryKvStore>(),
-        configuration.cacheCapacity, configuration.cachePolicy.policy,
+        configuration.cacheCapacity, configuration.cachePolicy,
         configuration.cacheShards);
     const auto *cacheStatus = cachedStore.get();
     auto activePolicies = cacheStatus->activePolicies();
@@ -210,8 +204,7 @@ int main(int argc, char **argv) {
         }
       } stopOnExit{node, *transport, clientTransport.get()};
 
-      const bool automatic =
-          configuration.cachePolicy.policy == CachePolicy::Auto;
+      const bool automatic = configuration.cachePolicy == CachePolicy::Auto;
       std::signal(SIGINT, requestStop);
       std::signal(SIGTERM, requestStop);
       transport->start(clientTransport ? TcpTransport::Traffic::Raft
@@ -222,7 +215,8 @@ int main(int argc, char **argv) {
       std::cout << "node " << configuration.id << " listening on "
                 << configuration.listen.host << ':' << configuration.listen.port
                 << '\n'
-                << "cache policy " << configuration.cachePolicy.name << '\n'
+                << "cache policy " << cachePolicyName(configuration.cachePolicy)
+                << '\n'
                 << "cache shards " << activePolicies.size() << '\n';
       if (configuration.peerListen)
         std::cout << "Raft peers listening on " << configuration.peerListen->host

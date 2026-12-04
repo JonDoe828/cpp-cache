@@ -25,9 +25,6 @@ using cppcache::storage::KvStateMachine;
 namespace {
 
 using CachePolicy = CachedKvStore::Policy;
-constexpr std::array cachePolicies{CachePolicy::Lru, CachePolicy::Lfu,
-                                   CachePolicy::Arc, CachePolicy::LruK,
-                                   CachePolicy::LfuK, CachePolicy::ArcK};
 
 class ReadCountingStore final : public IKvStore {
 public:
@@ -87,8 +84,10 @@ TEST_CASE("cache eviction never removes authoritative KV data", "[storage]") {
 
 TEST_CASE("cached KV uses the selected policy for eviction and admission",
           "[storage]") {
-  for (const auto policy : cachePolicies) {
-    CAPTURE(static_cast<int>(policy));
+  for (const auto &[name, policy] : CachedKvStore::kPolicyOptions) {
+    if (policy == CachePolicy::Auto)
+      continue;
+    CAPTURE(name);
     auto backingStore = std::make_unique<ReadCountingStore>();
     const auto *readCounter = backingStore.get();
     CachedKvStore store(std::move(backingStore), 2, policy);
@@ -101,6 +100,24 @@ TEST_CASE("cached KV uses the selected policy for eviction and admission",
     // The other policies keep the hot value. LRU fetches it again.
     REQUIRE(store.get("hot") == "value");
     REQUIRE(readCounter->reads == (policy == CachePolicy::Lru ? 1u : 0u));
+  }
+}
+
+TEST_CASE("cache policy options preserve CLI names and replay order",
+          "[storage][cache-policy]") {
+  constexpr std::array<CachedKvStore::PolicyOption, 7> expected{
+      {{"auto", CachePolicy::Auto},
+       {"lru", CachePolicy::Lru},
+       {"lfu", CachePolicy::Lfu},
+       {"arc", CachePolicy::Arc},
+       {"lru-k", CachePolicy::LruK},
+       {"lfu-k", CachePolicy::LfuK},
+       {"arc-k", CachePolicy::ArcK}}};
+  const auto &options = CachedKvStore::kPolicyOptions;
+  REQUIRE(options.size() == expected.size());
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    CHECK(options[index].name == expected[index].name);
+    CHECK(options[index].policy == expected[index].policy);
   }
 }
 
@@ -226,8 +243,10 @@ TEST_CASE("cached KV restores every shard at a bounded capacity",
 
 TEST_CASE("cached KV writes and restores cannot return stale values",
           "[storage]") {
-  for (const auto policy : cachePolicies) {
-    CAPTURE(static_cast<int>(policy));
+  for (const auto &[name, policy] : CachedKvStore::kPolicyOptions) {
+    if (policy == CachePolicy::Auto)
+      continue;
+    CAPTURE(name);
     CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2, policy);
     store.put("key", "old");
     REQUIRE(store.get("key") == "old");

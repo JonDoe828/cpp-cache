@@ -4,6 +4,7 @@
 #include <string>
 
 #include "cache/LfuCache.h"
+#include "cache/ShardedCache.h"
 #include "cache_test_support.h"
 #include "concurrent_test_support.h"
 

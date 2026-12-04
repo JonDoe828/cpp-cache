@@ -1,6 +1,8 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
+#include "cache/LfuCache.h"
+#include "cache/LruCache.h"
 #include "cache/internal/Sharding.h"
 
 #include <cstddef>
@@ -64,6 +66,28 @@ private:
   }
 
   std::vector<std::unique_ptr<Policy>> shards_;
+};
+
+// LRU cache split into independent shards to reduce lock contention.
+template <typename Key, typename Value>
+class ShardedLruCache : public ShardedCache<Key, Value, LruCache<Key, Value>> {
+public:
+  ShardedLruCache(std::size_t capacity, int shardCount)
+      : ShardedCache<Key, Value, LruCache<Key, Value>>(capacity, shardCount) {}
+};
+
+// LFU cache split into independent shards to reduce lock contention.
+template <typename Key, typename Value>
+class ShardedLfuCache : public ShardedCache<Key, Value, LfuCache<Key, Value>> {
+public:
+  ShardedLfuCache(
+      std::size_t capacity, int shardCount,
+      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
+      : ShardedCache<Key, Value, LfuCache<Key, Value>>(
+            capacity, shardCount, [maxAverageNum](std::size_t localCapacity) {
+              return std::make_unique<LfuCache<Key, Value>>(localCapacity,
+                                                           maxAverageNum);
+            }) {}
 };
 
 } // namespace cppcache::cache

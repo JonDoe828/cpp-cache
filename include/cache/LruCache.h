@@ -1,8 +1,6 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include "cache/ShardedCache.h"
-#include "cache/internal/KAdmissionCache.h"
 
 #include <concepts>
 #include <cstddef>
@@ -126,23 +124,6 @@ private:
   std::mutex mutex_;
   EntryList entries_;
   PositionMap positions_;
-};
-
-template <typename Key, typename Value>
-class LruKCache : public internal::KAdmissionCache<Key, Value,
-                                                  LruCache<Key, Value>,
-                                                  LruCache> {
-public:
-  using internal::KAdmissionCache<Key, Value, LruCache<Key, Value>,
-                                  LruCache>::KAdmissionCache;
-};
-
-// LRU cache split into independent shards to reduce lock contention.
-template <typename Key, typename Value>
-class ShardedLruCache : public ShardedCache<Key, Value, LruCache<Key, Value>> {
-public:
-  ShardedLruCache(std::size_t capacity, int shardCount)
-      : ShardedCache<Key, Value, LruCache<Key, Value>>(capacity, shardCount) {}
 };
 
 } // namespace cppcache::cache

@@ -6,7 +6,6 @@
 #include "cache/LruCache.h"
 #include "cache/internal/Sharding.h"
 
-#include <array>
 #include <functional>
 #include <new>
 #include <stdexcept>
@@ -203,12 +202,11 @@ void CachedKvStore::Shard::recordAccess(AccessKind kind, std::size_t keyHash) {
 }
 
 void CachedKvStore::Shard::selectPolicy() {
-  constexpr std::array candidates{Policy::Lru,  Policy::Lfu,  Policy::Arc,
-                                  Policy::LruK, Policy::LfuK, Policy::ArcK};
   Policy bestPolicy = activePolicy;
   std::size_t bestHits = replayHits(activePolicy);
-  for (const Policy policy : candidates) {
-    if (policy == activePolicy)
+  for (const auto &option : kPolicyOptions) {
+    const auto policy = option.policy;
+    if (policy == Policy::Auto || policy == activePolicy)
       continue;
     const auto hits = replayHits(policy);
     if (hits > bestHits) {

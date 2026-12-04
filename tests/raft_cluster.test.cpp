@@ -36,6 +36,7 @@ using cppcache::storage::InMemoryKvStore;
 using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
 using cppcache::storage::KvStateMachine;
+using raft_test::SwitchableStorage;
 using raft_test::ThreeNodeCluster;
 using raft_test::makeInMemoryStateMachine;
 using raft_test::put;
@@ -848,26 +849,6 @@ TEST_CASE("Raft ignores a snapshot older than the applied index",
   REQUIRE(node.handleAppendEntries({2, 3, 16, 1, {entry(17, 2)}, 17}).success);
   REQUIRE(node.localRead("k17") == "v17");
 }
-
-// Storage whose save() can be switched to fail, simulating a dying disk.
-class SwitchableStorage final : public cppcache::raft::IRaftStorage {
-public:
-  cppcache::raft::PersistedRaftState load() const override {
-    return inner_.load();
-  }
-  void save(const cppcache::raft::PersistedRaftState &state) override {
-    if (fail) {
-      failureObserved.store(true);
-      throw std::runtime_error("injected disk failure");
-    }
-    inner_.save(state);
-  }
-  std::atomic<bool> fail{false};
-  std::atomic<bool> failureObserved{false};
-
-private:
-  MemoryRaftStorage inner_;
-};
 
 TEST_CASE("In-process transport keeps a failing peer from killing callers",
           "[raft][cluster][regression]") {

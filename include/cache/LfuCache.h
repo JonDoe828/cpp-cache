@@ -1,14 +1,12 @@
 #pragma once
 
 #include "cache/ICachePolicy.h"
-#include "cache/ShardedCache.h"
 
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <iterator>
 #include <list>
-#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -260,20 +258,6 @@ private:
   std::mutex mutex_;
   NodeMap nodes_;
   std::unordered_map<std::size_t, FrequencyList> frequencyBuckets_;
-};
-
-// LFU cache split into independent shards to reduce lock contention.
-template <typename Key, typename Value>
-class ShardedLfuCache : public ShardedCache<Key, Value, LfuCache<Key, Value>> {
-public:
-  ShardedLfuCache(
-      std::size_t capacity, int shardCount,
-      int maxAverageNum = LfuCache<Key, Value>::kDefaultMaxAverageNum)
-      : ShardedCache<Key, Value, LfuCache<Key, Value>>(
-            capacity, shardCount, [maxAverageNum](std::size_t localCapacity) {
-              return std::make_unique<LfuCache<Key, Value>>(localCapacity,
-                                                           maxAverageNum);
-            }) {}
 };
 
 } // namespace cppcache::cache

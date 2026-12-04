@@ -11,9 +11,7 @@ namespace {
 // Wire size of an entry: term (8), operation (1), three length-prefixed
 // strings (4 each), and request id (8).
 std::size_t encodedSizeEstimate(const LogEntry &entry) {
-  const auto &command = entry.command;
-  return 29 + command.key.size() + command.value.size() +
-         command.clientId.size();
+  return 29 + entry.command.stringBytes();
 }
 
 } // namespace

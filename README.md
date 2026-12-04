@@ -38,11 +38,17 @@ cppcache::cache::LruCache<std::string, std::string> cache(128);
 cache.put("key", "value");
 ```
 
-`ArcCache`, `LfuCache`, `LruKCache`, `ShardedLruCache`, and
-`ShardedLfuCache` follow the same naming and include layout.
-`cache/KCachePolicies.h` provides `LfuKCache` and `ArcKCache`.
-`cache/ShardedCache.h` provides a generic sharding wrapper for all six policies.
-For policies with extra settings, its factory receives each shard's capacity.
+`cache/ArcCache.h` and `cache/LfuCache.h` expose `ArcCache` and `LfuCache`.
+Include `cache/KCachePolicies.h` for `LruKCache`, `LfuKCache`, and `ArcKCache`.
+Include `cache/ShardedCache.h` for `ShardedLruCache`, `ShardedLfuCache`, and
+the generic `ShardedCache` wrapper. For policies with extra settings, its
+factory receives each shard's capacity.
+
+Update older includes that referred to the LRU or LFU algorithm header for
+these wrappers. `LruKCache` is now a type alias. Include its public header
+instead of forward-declaring the former class. Update any class specializations
+and rebuild binaries that expose the old type.
+
 Public headers sit directly under `include/cache/`. The `internal/` directory
 contains shared implementation headers used by the cache policies.
 Projects that use this repository through `add_subdirectory` can link the
@@ -74,8 +80,9 @@ flowchart LR
     Core -->|ordered background save| RaftStorage[FileRaftStorage]
     Core -->|durable commits| Apply[RaftNode apply worker]
     Apply -->|apply in order| StateMachine[KvStateMachine]
+    Node -->|GET after quorum and applied ReadIndex| StateMachine
     StateMachine --> CachedStore[CachedKvStore]
-    CachedStore -->|authoritative data| MemoryStore[InMemoryKvStore]
+    CachedStore -->|cache miss or write| MemoryStore[Node-local full KV replica]
     CachedStore -->|hash key| Cache[Local cache shards]
 ```
 
@@ -442,14 +449,14 @@ ThreadSanitizer, and AddressSanitizer builds as three separate jobs.
 
 ### Local Verification
 
-The local WSL2 run on 2026-12-03 passed the full CTest suite in each
+The local WSL2 run on 2026-12-04 passed the full CTest suite in each
 configuration.
 
 | Configuration | Compiler | Passed |
 | --- | --- | ---: |
-| Debug | Clang 18.1.3 | 143/143 |
-| Debug with ASan/UBSan | GCC 13.3.0 | 143/143 |
-| Debug with TSan | GCC 13.3.0 | 143/143 |
+| Debug | Clang 18.1.3 | 144/144 |
+| Debug with ASan/UBSan | GCC 13.3.0 | 144/144 |
+| Debug with TSan | GCC 13.3.0 | 144/144 |
 
 The TCP integration test pauses a read during a cache miss and verifies that
 a hit on another shard of the same leader can return before the miss resumes.

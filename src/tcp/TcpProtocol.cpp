@@ -230,9 +230,7 @@ std::string encode(const ClientWireRequest &request) {
   constexpr std::size_t fixedBytes = 2 * sizeof(std::uint8_t) +
                                      4 * sizeof(std::uint32_t) +
                                      sizeof(std::uint64_t);
-  const auto payloadSize = fixedBytes + request.command.key.size() +
-                           request.command.value.size() +
-                           request.command.clientId.size();
+  const auto payloadSize = fixedBytes + request.command.stringBytes();
   if (payloadSize < kMaxFrameSize)
     writer.reserve(payloadSize);
   writer.boolean(request.read);
@@ -246,9 +244,7 @@ ClientWireRequest decodeClientRequest(std::string_view bytes) {
   ClientWireRequest request{reader.boolean(), readCommand(reader),
                             reader.u32()};
   reader.finish();
-  if (request.command.key.size() + request.command.value.size() +
-          request.command.clientId.size() >
-      kMaxCommandBytes)
+  if (request.command.stringBytes() > kMaxCommandBytes)
     throw WireDecodeError("client command exceeds size limit");
   if (request.timeoutMillis == 0 ||
       request.timeoutMillis > kMaxClientTimeoutMillis)

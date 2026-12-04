@@ -22,6 +22,7 @@ using cppcache::raft::Role;
 using cppcache::raft::Term;
 using cppcache::storage::KvCommand;
 using cppcache::storage::KvOperation;
+using raft_test::SwitchableStorage;
 
 namespace {
 
@@ -36,20 +37,6 @@ public:
 
   PersistedRaftState state;
   std::size_t saveCount{0};
-};
-
-class SwitchableStorage final : public cppcache::raft::IRaftStorage {
-public:
-  PersistedRaftState load() const override { return state; }
-
-  void save(const PersistedRaftState &newState) override {
-    if (fail)
-      throw std::runtime_error("injected save failure");
-    state = newState;
-  }
-
-  PersistedRaftState state;
-  bool fail{false};
 };
 
 KvCommand command(std::string value, std::uint64_t requestId = 1) {

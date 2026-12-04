@@ -286,8 +286,7 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
 std::optional<LogPosition> RaftNode::enqueueAppend(
     const storage::KvCommand &command, Term term,
     std::chrono::steady_clock::time_point deadline) {
-  const auto bytes = command.key.size() + command.value.size() +
-                     command.clientId.size();
+  const auto bytes = command.stringBytes();
   std::unique_lock<std::mutex> lock(appendMutex_);
   // Allow a large command on its own, as with replication batches.
   if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||

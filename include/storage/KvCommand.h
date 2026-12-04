@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -17,6 +18,10 @@ struct KvCommand {
   std::string value;
   std::string clientId;
   std::uint64_t requestId{0};
+
+  constexpr std::size_t stringBytes() const noexcept {
+    return key.size() + value.size() + clientId.size();
+  }
 };
 
 } // namespace cppcache::storage

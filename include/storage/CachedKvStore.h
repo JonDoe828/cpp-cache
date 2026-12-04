@@ -6,9 +6,11 @@
 #include "cache/LruCache.h"
 #include "storage/IKvStore.h"
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -20,6 +22,18 @@ namespace cppcache::storage {
 class CachedKvStore final : public IKvStore {
 public:
   enum class Policy { Lru, Lfu, Arc, LruK, Auto, LfuK, ArcK };
+
+  struct PolicyOption {
+    std::string_view name;
+    Policy policy;
+  };
+
+  // This order breaks ties between Auto candidates that beat the active policy.
+  static constexpr std::array kPolicyOptions{
+      PolicyOption{"auto", Policy::Auto},  PolicyOption{"lru", Policy::Lru},
+      PolicyOption{"lfu", Policy::Lfu},    PolicyOption{"arc", Policy::Arc},
+      PolicyOption{"lru-k", Policy::LruK}, PolicyOption{"lfu-k", Policy::LfuK},
+      PolicyOption{"arc-k", Policy::ArcK}};
 
   CachedKvStore(std::unique_ptr<IKvStore> backingStore,
                 std::size_t cacheCapacity, Policy policy = Policy::Lru,

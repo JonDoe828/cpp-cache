@@ -148,16 +148,38 @@ p1.v("p1-overlap", L(
   "第 1 批的提交进度已落盘后，第 2 批可以后台写盘，第 1 批同时可以应用并回复。",
   "Once batch 1's commit index is durable, its apply and reply can overlap batch 2's disk write."),
   S.text, 60, 868, 1180, 30);
+p1.v("p1-read", L("同一个 Leader 的 GET 路径", "GET path on one leader"),
+  S.layer, 40, 920, 1220, 173);
+const readGate = p1.v("p1-read-gate", L(box("Leader 读确认", "本轮多数派确认<br>本地应用到 ReadIndex"),
+  box("Leader read check", "Fresh quorum confirmation<br>Apply through ReadIndex")), S.module, 60, 975, 232, 74);
+const keyRouter = p1.v("p1-read-route", L(box("本地按 key 分流", "状态机持共享读锁"),
+  box("Route by key", "Shared state-machine read lock")), S.module, 342, 975, 232, 74);
+const shardX = p1.v("p1-read-x", L(box("分片 0 · GET x", "拿分片 0 的锁"),
+  box("Shard 0 · GET x", "Take the shard 0 lock")), S.module, 646, 960, 220, 46);
+const shardY = p1.v("p1-read-y", L(box("分片 1 · GET y", "拿分片 1 的锁"),
+  box("Shard 1 · GET y", "Take the shard 1 lock")), S.module, 646, 1018, 220, 46);
+const backing = p1.v("p1-read-backing", L(box("Leader 本地底层 KV", "未命中时回源<br>回源共用一把后端锁"),
+  box("Leader's backing KV store", "Cache misses read here<br>Misses share one backing-store lock")), S.module, 940, 975, 300, 74);
+p1.e(readGate, keyRouter, "", { atY: 1012 });
+p1.e(keyRouter, shardX, "", { atY: 983 });
+p1.e(keyRouter, shardY, "", { atY: 1041 });
+p1.e(shardX, backing, L("未命中", "Miss"), { atY: 983, off: [0, -12] });
+p1.e(shardY, backing, L("未命中", "Miss"), { atY: 1041, off: [0, -12] });
+p1.v("p1-read-note", L("命中时直接返回。不同片可并行，同片共用一把锁并排队。",
+  "Cache hits return directly. Hits on different shards can overlap. Requests on the same shard share its lock."),
+  S.text, 60, 1066, 1180, 24);
 p1.v("p1-note", L(
   "• 3 节点里，Leader 和任意一个 Follower 确认落盘就构成多数派。<br>" +
-  "• 读请求需要本任期的新多数派确认和一条已提交的本任期日志。状态机应用至本次读取位置后，再读本地 KV。<br>" +
+  "• 强一致 GET 由 Leader 处理。它需要本任期的新多数派确认和一条已提交的本任期日志。<br>" +
   "• 候选节点拿到多数票后，先落盘本任期的 no-op，再成为 Leader。落后太多的 Follower 通过 InstallSnapshot 安装快照。<br>" +
+  "• 每个节点保存完整 KV 副本，缓存和锁各自在本节点进程内。<br>" +
   "• 每节点默认 4 个本地缓存分片，各片独立选择策略。缓存内容不进快照和 Raft 日志。",
   "• In a three-node cluster, the leader and any one follower form a quorum once both have saved the entry.<br>" +
-  "• Reads need a fresh quorum and a committed entry in the current term. The state machine must apply through the read index.<br>" +
+  "• The leader serves linearizable GETs after fresh quorum confirmation and a commit in the current term.<br>" +
   "• A candidate with a majority persists a current-term no-op before becoming leader. A lagging follower can catch up via InstallSnapshot.<br>" +
+  "• Each node keeps a full KV replica. Caches and their locks are local to each node process.<br>" +
   "• Each node defaults to four local cache shards. Each shard picks its own policy. Cache contents stay out of snapshots and the Raft log."),
-  S.text, 40, 920, 1220, 90);
+  S.text, 40, 1107, 1220, 90);
 
 // ---------------- Page 2: module layers inside one node ----------------
 const p2 = new Page("layers", L("2 模块分层", "2 Module layers"));
@@ -212,7 +234,7 @@ row("p2-raft", L("共识层 · raft_lib", "Consensus · raft_lib"), 280, 390, 98
   [L("合批协调线程", "Group commit worker"), L("追加日志前再次检查超时<br>按日志索引和任期登记结果", "Rechecks deadlines before append<br>Tracks results by log index and term")],
   [L("应用线程", "Apply worker"), L("按序应用已持久提交的日志<br>交付结果时使用独立的短时锁", "Applies durable commits in order<br>Delivers results under a short-lived lock")]], 220);
 row("p2-sm", L("状态机层 · storage_lib", "State machine · storage_lib"), 280, 540, 480, [
-  ["KvStateMachine", L("GET 共享读锁<br>按序应用和请求去重", "Shared read lock for GETs<br>Ordered apply and deduplication")],
+  ["KvStateMachine", L("多片模式下 GET 持共享读锁<br>按序应用和请求去重", "Shared lock for multi-shard GETs<br>Ordered apply and deduplication")],
   ["KvCodec", L("命令与快照编解码", "Command and snapshot codec")]], 210);
 row("p2-persist", L("Raft 持久化 · raft_lib · IRaftStorage", "Raft persistence · raft_lib · IRaftStorage"), 780, 540, 480, [
   ["FileRaftStorage", L("后台线程按序保存 Raft 状态<br>文件 fsync → rename → 目录 fsync", "Background writer saves Raft state<br>File fsync → rename → dir fsync")],
@@ -222,13 +244,13 @@ row("p2-store", L("存储层 · storage_lib · IKvStore", "Storage · storage_li
     "Four key-based shards by default<br>Each shard lock protects refills and writes")],
   [L("Auto 选策略", "Auto policy"), L("每片从 LRU-K 起步<br>每 4,096 条片内样本回放六种策略<br>读命中数更高才切换",
     "Each shard starts with LRU-K<br>Replays 6 policies per 4,096 local operations<br>Switches only for more read hits")],
-  ["InMemoryKvStore", L("哈希表 + 读写锁，权威数据", "Hash map + reader-writer lock, authoritative data")]], 300);
+  ["InMemoryKvStore", L("每节点保存完整 KV 副本<br>缓存未命中共用后端访问锁", "One full KV replica per node<br>Cache misses share a backing-store lock")]], 300);
 row("p2-cache", L("缓存层 · 公开头文件 include/cache/ · ICachePolicy", "Cache · Public headers in include/cache/ · ICachePolicy"), 280, 840, 980, [
-  ["LruCache · LruKCache", L("公开入口 LruCache.h", "Public header LruCache.h")],
+  ["LruCache", L("公开入口 LruCache.h", "Public header LruCache.h")],
   ["LfuCache", L("频次桶，带老化", "Frequency buckets with aging")],
   ["ArcCache", L("自适应，带幽灵表", "Adaptive, with ghost lists")],
-  ["LfuKCache · ArcKCache", L("公开入口 KCachePolicies.h", "Public header KCachePolicies.h")],
-  ["ShardedCache", L("六种策略共用分片包装", "Sharding wrapper for all six policies")]], 176, 200);
+  ["LruKCache · LfuKCache<br>ArcKCache", L("公开入口 KCachePolicies.h", "Public header KCachePolicies.h")],
+  ["ShardedCache", L("通用分片包装<br>含 LRU、LFU 分片入口", "Generic sharding wrapper<br>Includes sharded LRU and LFU")]], 176, 200);
 p2.v("p2-cache-internal", box("cache/internal/", L(
   "KAdmissionCache.h · K 次访问后进入主缓存　|　Sharding.h · 计算分片数和 key 路由",
   "KAdmissionCache.h · Admission after K accesses　|　Sharding.h · Shard count and key routing")),
