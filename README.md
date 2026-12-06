@@ -108,8 +108,8 @@ flowchart LR
 
 Raft consensus, persistence, and transport interfaces are grouped in
 `src/raft/` and `include/raft/`. The TCP adapter, client, and framing code
-live in `src/tcp/`, with public headers in `include/tcp/`. The original
-`raft/Tcp*.h` paths forward to the public TCP headers for existing consumers.
+live in `src/tcp/`. Include the public TCP headers as `tcp/TcpEndpoint.h`,
+`tcp/TcpKvClient.h`, and `tcp/TcpTransport.h`.
 
 Cache metadata is intentionally excluded from snapshots and Raft logs.
 
