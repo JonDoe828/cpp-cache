@@ -107,6 +107,11 @@ if(BUILD_TESTING OR CPP_CACHE_BUILD_BENCHMARKS)
 
   FetchContent_MakeAvailable(Catch2)
 
+  if(TARGET Catch2 AND TARGET Catch2WithMain)
+    # Keep clangd from borrowing Catch2's flags for cpp-cache headers.
+    set_property(TARGET Catch2 Catch2WithMain PROPERTY EXPORT_COMPILE_COMMANDS OFF)
+  endif()
+
   function(add_cpp_cache_catch_executable target source project_library catch_library)
     add_executable(${target} ${source})
     if(NOT CATCH_CONFIG_COUNTER AND NOT CATCH_CONFIG_NO_COUNTER)
