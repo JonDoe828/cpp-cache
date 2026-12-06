@@ -7,16 +7,14 @@
 
 namespace cppcache::cache {
 
+// Each alias selects the main cache. Candidates are tracked in a separate LRU.
 template <typename Key, typename Value>
-using LruKCache =
-    internal::KAdmissionCache<Key, Value, LruCache<Key, Value>, LruCache>;
+using LruKCache = internal::KAdmissionCache<Key, Value, LruCache<Key, Value>>;
 
 template <typename Key, typename Value>
-using LfuKCache =
-    internal::KAdmissionCache<Key, Value, LfuCache<Key, Value>, LruCache>;
+using LfuKCache = internal::KAdmissionCache<Key, Value, LfuCache<Key, Value>>;
 
 template <typename Key, typename Value>
-using ArcKCache =
-    internal::KAdmissionCache<Key, Value, ArcCache<Key, Value>, LruCache>;
+using ArcKCache = internal::KAdmissionCache<Key, Value, ArcCache<Key, Value>>;
 
 } // namespace cppcache::cache

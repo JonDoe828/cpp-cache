@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cache/LruCache.h"
+
 #include <concepts>
 #include <cstddef>
 #include <mutex>
@@ -7,53 +9,53 @@
 
 namespace cppcache::cache::internal {
 
-// A key is admitted to the main cache only after k accesses, so
-// one-off keys do not evict hot ones. Access counts live in a bounded LRU
-// history list; only `put` creates history entries (a `get` of an unknown key
-// does not), and the value is parked in the history entry until admission.
-// History operations add O(1) average work.
-template <typename Key, typename Value, typename Policy,
-          template <typename, typename> class HistoryCache>
-class KAdmissionCache : public Policy {
+// Promotes keys to the main cache after k accesses to protect resident keys
+// from one-off accesses. The candidate cache holds values and access counts
+// until promotion. Its default LRU implementation takes O(1) average work
+// per operation.
+template <typename Key, typename Value, typename MainCache,
+          template <typename, typename> class CandidateCache = LruCache>
+class KAdmissionCache : public MainCache {
 public:
-  // Without history capacity, access counts cannot accumulate and no key could
-  // ever reach k, so a non-positive historyCapacity falls back to k = 1.
-  template <std::integral Capacity, std::integral HistoryCapacity>
-  KAdmissionCache(Capacity capacity, HistoryCapacity historyCapacity, int k)
-      : Policy(capacity), admissionThreshold_(k > 0 && historyCapacity > 0
-                                                  ? static_cast<std::size_t>(k)
-                                                  : std::size_t{1}),
-        historyCache_(historyCapacity) {}
+  // An empty candidate cache cannot retain access counts. Fall back to direct
+  // admission (k = 1) when it has no capacity.
+  template <std::integral MainCapacity, std::integral CandidateCapacity>
+  KAdmissionCache(MainCapacity mainCapacity,
+                  CandidateCapacity candidateCapacity, int k)
+      : MainCache(mainCapacity),
+        admissionThreshold_(k > 0 && candidateCapacity > 0
+                                ? static_cast<std::size_t>(k)
+                                : std::size_t{1}),
+        candidateCache_(candidateCapacity) {}
 
   bool get(const Key &key, Value &value) override {
     if (!this->hasCapacity())
       return false;
 
     std::lock_guard<std::mutex> lock(admissionMutex_);
-    if (Policy::get(key, value))
+    if (MainCache::get(key, value))
       return true;
 
-    // Only put creates history entries; reading an unknown key must not
-    // occupy the bounded history list.
-    HistoryEntry history;
-    if (!historyCache_.get(key, history))
+    // Only put creates candidates, so unknown reads leave candidate space free.
+    CandidateEntry candidate;
+    if (!candidateCache_.get(key, candidate))
       return false;
-    ++history.accessCount;
+    ++candidate.accessCount;
 
-    if (history.accessCount >= admissionThreshold_ && history.value) {
+    if (candidate.accessCount >= admissionThreshold_ && candidate.value) {
       // The output is assigned last: `value` may be the same object as `key`.
-      historyCache_.remove(key);
-      Policy::put(key, *history.value);
-      value = *history.value;
+      candidateCache_.remove(key);
+      MainCache::put(key, *candidate.value);
+      value = *candidate.value;
       return true;
     }
 
-    historyCache_.put(key, history);
+    candidateCache_.put(key, candidate);
     return false;
   }
 
-  // The policy's one-argument get calls the virtual overload above.
-  using Policy::get;
+  // The main cache's one-argument get calls the virtual overload above.
+  using MainCache::get;
 
   void put(const Key &key, const Value &value) override {
     if (!this->hasCapacity())
@@ -63,42 +65,42 @@ public:
     if (this->updateIfPresent(key, value))
       return;
 
-    HistoryEntry history;
-    (void)historyCache_.get(key, history);
-    ++history.accessCount;
-    history.value = value;
+    CandidateEntry candidate;
+    (void)candidateCache_.get(key, candidate);
+    ++candidate.accessCount;
+    candidate.value = value;
 
-    if (history.accessCount >= admissionThreshold_) {
-      historyCache_.remove(key);
-      Policy::put(key, value);
+    if (candidate.accessCount >= admissionThreshold_) {
+      candidateCache_.remove(key);
+      MainCache::put(key, value);
       return;
     }
 
-    historyCache_.put(key, history);
+    candidateCache_.put(key, candidate);
   }
 
   void remove(const Key &key) override {
     std::lock_guard<std::mutex> lock(admissionMutex_);
-    Policy::remove(key);
-    historyCache_.remove(key);
+    MainCache::remove(key);
+    candidateCache_.remove(key);
   }
 
   void purge() override {
     std::lock_guard<std::mutex> lock(admissionMutex_);
-    Policy::purge();
-    historyCache_.purge();
+    MainCache::purge();
+    candidateCache_.purge();
   }
 
 private:
-  struct HistoryEntry {
+  struct CandidateEntry {
     std::size_t accessCount{0};
     std::optional<Value> value;
   };
 
   const std::size_t admissionThreshold_;
-  // Serializes operations that span the main cache and history.
+  // Serializes operations that span both caches.
   std::mutex admissionMutex_;
-  HistoryCache<Key, HistoryEntry> historyCache_;
+  CandidateCache<Key, CandidateEntry> candidateCache_;
 };
 
 } // namespace cppcache::cache::internal
