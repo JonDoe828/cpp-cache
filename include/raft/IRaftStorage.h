@@ -11,6 +11,11 @@ class IRaftStorage {
 public:
   virtual ~IRaftStorage() = default;
   virtual bool requiresBackgroundWriter() const noexcept { return true; }
+  // Checked before queueing or mutating the log. May run concurrently with
+  // save().
+  virtual bool supportsCommandSize(const storage::KvCommand &) const noexcept {
+    return true;
+  }
   virtual PersistedRaftState load() const = 0;
   virtual void save(const PersistedRaftState &state) = 0;
 };

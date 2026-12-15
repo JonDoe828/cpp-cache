@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using cppcache::storage::CachedKvStore;
@@ -26,13 +27,15 @@ namespace {
 
 using CachePolicy = CachedKvStore::Policy;
 
-class ReadCountingStore final : public IKvStore {
+class InstrumentedKvStore final : public IKvStore {
 public:
   std::optional<std::string> get(const std::string &key) override {
     ++reads;
     return store_.get(key);
   }
   void put(const std::string &key, const std::string &value) override {
+    if (std::exchange(failNextPut, false))
+      throw std::runtime_error("injected KV write failure");
     store_.put(key, value);
   }
   bool erase(const std::string &key) override { return store_.erase(key); }
@@ -41,6 +44,7 @@ public:
   void restore(const Entries &entries) override { store_.restore(entries); }
 
   std::size_t reads{0};
+  bool failNextPut{false};
 
 private:
   InMemoryKvStore store_;
@@ -67,7 +71,7 @@ TEST_CASE("in-memory KV store supports CRUD and snapshots", "[storage]") {
 }
 
 TEST_CASE("cache eviction never removes authoritative KV data", "[storage]") {
-  auto backingStore = std::make_unique<ReadCountingStore>();
+  auto backingStore = std::make_unique<InstrumentedKvStore>();
   const auto *readCounter = backingStore.get();
   CachedKvStore store(std::move(backingStore), 1, CachePolicy::Lru);
   store.put("alpha", "one");
@@ -88,7 +92,7 @@ TEST_CASE("cached KV uses the selected policy for eviction and admission",
     if (policy == CachePolicy::Auto)
       continue;
     CAPTURE(name);
-    auto backingStore = std::make_unique<ReadCountingStore>();
+    auto backingStore = std::make_unique<InstrumentedKvStore>();
     const auto *readCounter = backingStore.get();
     CachedKvStore store(std::move(backingStore), 2, policy);
 
@@ -125,7 +129,7 @@ TEST_CASE("LFU-K and ARC-K keep first accesses in candidate history",
           "[storage][cache-policy]") {
   for (const auto policy : {CachePolicy::LfuK, CachePolicy::ArcK}) {
     CAPTURE(static_cast<int>(policy));
-    auto backingStore = std::make_unique<ReadCountingStore>();
+    auto backingStore = std::make_unique<InstrumentedKvStore>();
     const auto *readCounter = backingStore.get();
     CachedKvStore store(std::move(backingStore), 1, policy);
 
@@ -303,6 +307,27 @@ TEST_CASE("KV state machine rejects duplicate client requests",
   REQUIRE(stateMachine.apply(command).applied);
   REQUIRE_FALSE(stateMachine.apply(command).applied);
   REQUIRE(stateMachine.get("key") == "first");
+}
+
+TEST_CASE("KV state machine allows retry after a failed store write",
+          "[state-machine]") {
+  auto store = std::make_unique<InstrumentedKvStore>();
+  auto *backingStore = store.get();
+  KvStateMachine stateMachine(std::move(store));
+  REQUIRE(stateMachine.apply({KvOperation::Put, "key", "a", "client-1", 1})
+              .applied);
+  const auto before = stateMachine.snapshot();
+
+  const KvCommand append{KvOperation::Append, "key", "b", "client-1", 2};
+  backingStore->failNextPut = true;
+  REQUIRE_THROWS_AS(stateMachine.apply(append), std::runtime_error);
+  const auto failed = stateMachine.snapshot();
+  CHECK(failed.clients == before.clients);
+  CHECK(failed.lastApplySequence == before.lastApplySequence);
+
+  REQUIRE(stateMachine.apply(append).applied);
+  CHECK_FALSE(stateMachine.apply(append).applied);
+  CHECK(stateMachine.get("key") == "ab");
 }
 
 TEST_CASE("KV rejects invalid operations before encoding or deduplication",

@@ -10,6 +10,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using cppcache::raft::AppendEntriesRequest;
 using cppcache::raft::FileRaftStorage;
@@ -478,6 +480,33 @@ TEST_CASE("Raft conflict hint stops after the snapshot boundary",
               .success);
 }
 
+TEST_CASE("Raft conflict hint finds the first retained entry of a later term",
+          "[raft][snapshot][replication]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  REQUIRE(follower.handleInstallSnapshot({1, 1, 5, 1, "snapshot"}).success);
+  const AppendEntriesRequest entries{2,
+                                     1,
+                                     5,
+                                     1,
+                                     {{1, command("a", 1)},
+                                      {1, command("b", 2)},
+                                      {2, command("c", 3)},
+                                      {2, command("d", 4)},
+                                      {2, command("e", 5)}},
+                                     5};
+  REQUIRE(follower.handleAppendEntries(entries).success);
+
+  const auto conflict = follower.handleAppendEntries({3, 3, 10, 3, {}, 10});
+  REQUIRE_FALSE(conflict.success);
+  CHECK(conflict.nextIndexHint == 8);
+  const auto persisted = storage->load();
+  CHECK(persisted.currentTerm == 3);
+  CHECK(persisted.commitIndex == 5);
+  REQUIRE(persisted.log.size() == 5);
+  CHECK(persisted.log.back().command.value == "e");
+}
+
 TEST_CASE("Raft follower commits only entries verified by the request",
           "[raft][replication][regression]") {
   RaftCore follower(2, {1, 3}, std::make_shared<MemoryRaftStorage>());
@@ -620,6 +649,42 @@ TEST_CASE("file Raft storage rejects state it cannot load back",
     REQUIRE_THROWS_AS(storage.save(invalid), std::runtime_error);
     REQUIRE(storage.load().currentTerm == 7);
   }
+}
+
+TEST_CASE("Raft rejects unpersistable commands before changing the log",
+          "[raft][persistence][regression]") {
+  const raft_test::TemporaryRaftStateFile file("cpp-cache-raft-batch-");
+  auto storage = std::make_shared<FileRaftStorage>(file.path);
+  RaftCore core(1, {2}, storage);
+  RaftCore voter(2, {1}, std::make_shared<MemoryRaftStorage>());
+  elect(core, voter, 2);
+  constexpr std::size_t maxFieldBytes = 64u * 1024 * 1024;
+  std::vector<KvCommand> batch;
+  batch.push_back(command("first"));
+  batch.push_back(command(std::string(maxFieldBytes + 1, 'x'), 2));
+  REQUIRE_THROWS_AS(core.appendBatch(batch), std::invalid_argument);
+  CHECK(core.lastLogIndex() == 1);
+  CHECK(batch.front().value == "first");
+
+  AppendEntriesRequest request{2, 2, 0, 0, {{2, command("replacement")}}, 2};
+  request.entries.push_back({2, std::move(batch.back())});
+  const auto rejected = core.handleAppendEntries(request);
+  REQUIRE_FALSE(rejected.success);
+  CHECK(rejected.term == 2);
+  CHECK(core.role() == Role::Follower);
+  CHECK(core.lastLogIndex() == 1);
+  const auto unchanged = storage->load();
+  CHECK(unchanged.currentTerm == 2);
+  CHECK(unchanged.commitIndex == 0);
+  REQUIRE(unchanged.log.size() == 1);
+  CHECK(unchanged.log.front().term == 1);
+
+  // The format limits each field separately, not the sum of their lengths.
+  request.entries.back().command.value.resize(maxFieldBytes);
+  REQUIRE(core.handleAppendEntries(request).success);
+  const auto persisted = storage->load();
+  REQUIRE(persisted.log.size() == 2);
+  CHECK(persisted.log.back().command.value.size() == maxFieldBytes);
 }
 
 TEST_CASE("Raft replays committed entries after restart",

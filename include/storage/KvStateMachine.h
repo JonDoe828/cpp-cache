@@ -48,10 +48,15 @@ public:
   void restore(const KvSnapshot &snapshot);
 
 private:
+  using ClientRecords = std::unordered_map<std::string, ClientRequestRecord>;
+
+  void recordAppliedRequestLocked(const KvCommand &command,
+                                  ClientRecords::iterator requestIt);
+
   mutable std::shared_mutex mutex_;
   std::unique_ptr<IKvStore> store_;
   const ReadMode readMode_;
-  std::unordered_map<std::string, ClientRequestRecord> clients_;
+  ClientRecords clients_;
   std::map<std::uint64_t, std::string> clientsBySequence_;
   std::uint64_t lastApplySequence_{0};
 };

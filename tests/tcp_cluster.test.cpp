@@ -333,8 +333,8 @@ TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   address.sin_port = htons(endpoint.port);
   const std::array<LoopbackSocket, 4> pending;
-  const std::array fragmentSizes{sizeof(networkSize) - 1, prefixSize + 1,
-                                 sizeof(networkSize) - 1, prefixSize + 1};
+  const std::array fragmentSizes{sizeof(networkSize) - 1, sizeof(networkSize),
+                                 prefixSize, prefixSize + 1};
   for (std::size_t index = 0; index < pending.size(); ++index) {
     const int socket = pending[index].get();
     REQUIRE(::connect(socket, reinterpret_cast<sockaddr *>(&address),
@@ -373,6 +373,43 @@ TEST_CASE("TCP receives heartbeats while other frames arrive in fragments",
   REQUIRE(::poll(&rejected, 1, 600) == 1);
   char byte;
   CHECK(::recv(oversized.get(), &byte, sizeof(byte), MSG_DONTWAIT) == 0);
+}
+
+TEST_CASE("TCP releases the client buffer budget after an incomplete frame",
+          "[tcp][regression]") {
+  const Endpoint endpoint{"127.0.0.1", availablePort()};
+  RaftNode node(1, {}, std::make_shared<MemoryRaftStorage>(),
+                makeInMemoryStateMachine());
+  TcpTransport receiver(1, endpoint, {});
+  receiver.attach(&node);
+  receiver.start(TcpTransport::Traffic::Client);
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(endpoint.port);
+  const LoopbackSocket incomplete;
+  const int socket = incomplete.get();
+  REQUIRE(::connect(socket, reinterpret_cast<sockaddr *>(&address),
+                    sizeof(address)) == 0);
+  const auto size = htonl(tcp::kMaxFrameSize);
+  REQUIRE(::send(socket, &size, sizeof(size), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(sizeof(size)));
+  REQUIRE(::send(socket, &tcp::kClientRequest, 1, MSG_NOSIGNAL) == 1);
+  REQUIRE(::shutdown(socket, SHUT_WR) == 0);
+  pollfd closed{socket, POLLIN, 0};
+  REQUIRE(::poll(&closed, 1, 1000) == 1);
+  char byte;
+  REQUIRE(::recv(socket, &byte, 1, MSG_DONTWAIT) == 0);
+
+  // This request cannot use the small-frame reserve. The stopped node must
+  // still receive it and return a normal NotLeader response.
+  const auto payload = tcp::encode(tcp::ClientWireRequest{
+      false, raft_test::put(std::string(8192, 'x'), 1), 1000});
+  const auto reply = tcp::callEndpoint(endpoint, 1s, tcp::kClientRequest,
+                                       payload, tcp::kClientResponse);
+  REQUIRE(reply);
+  CHECK(tcp::decodeClientResponse(*reply).status == ClientStatus::NotLeader);
 }
 
 TEST_CASE("TCP queue bounds requests and discards expired writes",

@@ -108,6 +108,11 @@ live in `src/tcp/`. Include the public TCP headers as `tcp/TcpEndpoint.h`,
 - TCP client replies have a 64 MiB frame limit. Repeated appends can create a
   value too large to return. Such an append can commit before the reply fails,
   and subsequent TCP reads of the full value can time out.
+- File-backed Raft limits each command's key, value and client ID to 64 MiB
+  apiece. The native `RaftNode::submit` API throws `std::invalid_argument`
+  before queuing a command that exceeds any of these limits. This leaves
+  the rest of the write group eligible for persistence. The in-memory store
+  imposes no such field limit. TCP has its own limit on the entire frame.
 - Each RPC opens a new TCP connection. Persistent peer connections and
   connection pooling are outside the current scope.
 - Each listener has one receive thread using level-triggered `epoll` on Linux

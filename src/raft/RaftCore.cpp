@@ -209,6 +209,13 @@ void RaftCore::becomeLeaderLocked(StateLock &lock) {
 }
 
 // Log append and replication.
+void RaftCore::validateCommand(const storage::KvCommand &command) const {
+  if (!storage::isValidKvOperation(command.operation))
+    throw std::invalid_argument("invalid KV operation");
+  if (!storage_->supportsCommandSize(command))
+    throw std::invalid_argument("raft command exceeds storage size limit");
+}
+
 std::optional<LogPosition> RaftCore::append(const storage::KvCommand &command) {
   auto entry = command;
   return appendBatch(std::span(&entry, 1));
@@ -218,6 +225,8 @@ std::optional<LogPosition>
 RaftCore::appendBatch(std::span<storage::KvCommand> commands,
                       std::optional<Term> expectedTerm,
                       const std::function<void(LogPosition)> &onAppended) {
+  for (const auto &command : commands)
+    validateCommand(command);
   return appendPreparedBatch(expectedTerm, [commands] { return commands; },
                              onAppended);
 }
@@ -287,6 +296,24 @@ RaftCore::makeAppendEntries(NodeId peer) const {
                               std::move(entries), durableCommitIndex_};
 }
 
+LogIndex RaftCore::conflictHintLocked(LogIndex index, Term conflictTerm) const {
+  if (index - snapshotIndex_ <= 1 || termAt(index - 1) != conflictTerm)
+    return index;
+
+  // Terms are nondecreasing. Search only the retained prefix, excluding the
+  // snapshot even when its term matches the first retained entry.
+  LogIndex first = snapshotIndex_ + 1;
+  LogIndex last = index - 1;
+  while (first < last) {
+    const LogIndex middle = first + (last - first) / 2;
+    if (termAt(middle) == conflictTerm)
+      last = middle;
+    else
+      first = middle + 1;
+  }
+  return first;
+}
+
 AppendEntriesResponse
 RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
   // A successful response also returns the index following this batch.
@@ -316,23 +343,10 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
     return rejectWithHint(snapshotIndex_ + 1);
   if (request.previousLogIndex > lastLogIndexLocked())
     return rejectWithHint(lastLogIndexLocked() + 1);
-  if (termAt(request.previousLogIndex) != request.previousLogTerm) {
-    const Term conflictTerm = termAt(request.previousLogIndex);
-    LogIndex hint = request.previousLogIndex;
-    if (hint - snapshotIndex_ > 1 && termAt(hint - 1) == conflictTerm) {
-      // Log terms are nondecreasing. Search only the retained prefix.
-      LogIndex first = snapshotIndex_ + 1;
-      --hint;
-      while (first < hint) {
-        const LogIndex middle = first + (hint - first) / 2;
-        if (termAt(middle) == conflictTerm)
-          hint = middle;
-        else
-          first = middle + 1;
-      }
-    }
-    return rejectWithHint(hint);
-  }
+  const Term localTerm = termAt(request.previousLogIndex);
+  if (localTerm != request.previousLogTerm)
+    return rejectWithHint(
+        conflictHintLocked(request.previousLogIndex, localTerm));
 
   const auto localStart =
       log_.begin() + (request.previousLogIndex - snapshotIndex_);
@@ -346,6 +360,13 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
                                static_cast<LogIndex>(local - log_.begin());
     if (conflictIndex <= commitIndex_)
       return rejectWithHint(conflictIndex);
+    // A peer may use a different storage backend. Honor its term, but check
+    // the whole replacement suffix before discarding any local entries.
+    for (auto entry = incoming; entry != request.entries.end(); ++entry) {
+      if (!storage::isValidKvOperation(entry->command.operation) ||
+          !storage_->supportsCommandSize(entry->command))
+        return rejectWithHint(conflictIndex);
+    }
     log_.erase(local, log_.end());
     log_.insert(log_.end(), incoming, request.entries.end());
     persistentStateChanged = true;

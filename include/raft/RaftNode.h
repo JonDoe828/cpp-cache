@@ -83,20 +83,31 @@ private:
     std::optional<LogPosition> position;
     bool ready{false};
   };
+  using WriteGroup = std::vector<std::shared_ptr<PendingAppend>>;
 
   void run();
   void runApply();
   void runWriteGroups();
-  void publishAppends(const std::vector<std::shared_ptr<PendingAppend>> &batch,
+  bool takeWriteGroup(WriteGroup &batch);
+  void publishAppends(const WriteGroup &batch,
                       std::optional<LogPosition> first);
   std::optional<LogPosition>
   enqueueAppend(const storage::KvCommand &command, Term term,
                 std::chrono::steady_clock::time_point deadline);
+  SubmitResult waitForResult(LogPosition position,
+                             std::chrono::steady_clock::time_point deadline);
   void runElection();
   void runVoting(NodeId peer);
   void runReplication(PeerWorker &peer);
   std::uint64_t requestReplication();
   void replicatePeer(PeerWorker &peer);
+  bool installSnapshotIfNeeded(IRaftTransport &transport, NodeId peer,
+                               Term term);
+  bool recordReadConfirmation(PeerWorker &peer, Term term,
+                              std::uint64_t generation);
+  std::optional<LogIndex>
+  confirmedReadIndexLocked(Term term, std::uint64_t generation) const;
+  ReadResult readConfirmed(const std::string &key, Term term);
   void applyCommitted();
   void resetElectionDeadline();
   void recordWorkerFailure(std::string message);
@@ -119,7 +130,7 @@ private:
   std::mutex appendMutex_;
   std::condition_variable appendQueued_;
   std::condition_variable appendCompleted_;
-  std::vector<std::shared_ptr<PendingAppend>> appendQueue_;
+  WriteGroup appendQueue_;
   std::size_t queuedAppendBytes_{0};
   mutable std::mutex workerFailureMutex_;
   std::optional<std::string> workerFailure_;

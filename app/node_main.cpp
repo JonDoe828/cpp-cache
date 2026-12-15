@@ -95,13 +95,38 @@ struct Configuration {
   std::size_t snapshotThreshold{1000};
 };
 
+void addPeer(std::unordered_map<NodeId, Endpoint> &peers,
+             const std::string &value) {
+  const auto separator = value.find('=');
+  if (separator == std::string::npos)
+    throw std::invalid_argument("peer must have id=host:port form");
+  const auto id = parseNumber<NodeId>(
+      std::string_view(value).substr(0, separator), "--peer");
+  if (id == 0)
+    throw std::invalid_argument("--peer id must be greater than zero");
+  auto endpoint = cppcache::raft::parseEndpoint(value.substr(separator + 1));
+  if (!peers.emplace(id, std::move(endpoint)).second)
+    throw std::invalid_argument("duplicate --peer id: " + std::to_string(id));
+}
+
+void validateConfiguration(const Configuration &configuration) {
+  if (configuration.id == 0 || configuration.listen.port == 0 ||
+      configuration.dataPath.empty())
+    throw std::invalid_argument("--id, --listen and --data are required");
+  if (configuration.peerListen &&
+      configuration.peerListen->host == configuration.listen.host &&
+      configuration.peerListen->port == configuration.listen.port)
+    throw std::invalid_argument(
+        "--peer-listen and --listen must use different endpoints");
+}
+
 Configuration parseArguments(int argc, char **argv) {
   Configuration configuration;
-  for (int index = 1; index < argc; ++index) {
+  for (int index = 1; index < argc; index += 2) {
     const std::string option = argv[index];
     if (index + 1 >= argc)
       throw std::invalid_argument("missing value for " + option);
-    const std::string value = argv[++index];
+    const std::string value = argv[index + 1];
     if (option == "--id") {
       configuration.id = parseNumber<NodeId>(value, option);
     } else if (option == "--listen") {
@@ -109,16 +134,7 @@ Configuration parseArguments(int argc, char **argv) {
     } else if (option == "--peer-listen") {
       configuration.peerListen = cppcache::raft::parseEndpoint(value);
     } else if (option == "--peer") {
-      const auto separator = value.find('=');
-      if (separator == std::string::npos)
-        throw std::invalid_argument("peer must have id=host:port form");
-      const auto id = parseNumber<NodeId>(
-          std::string_view(value).substr(0, separator), option);
-      if (id == 0)
-        throw std::invalid_argument("--peer id must be greater than zero");
-      auto endpoint = cppcache::raft::parseEndpoint(value.substr(separator + 1));
-      if (!configuration.peers.emplace(id, std::move(endpoint)).second)
-        throw std::invalid_argument("duplicate --peer id: " + std::to_string(id));
+      addPeer(configuration.peers, value);
     } else if (option == "--data") {
       configuration.dataPath = value;
     } else if (option == "--cache-capacity") {
@@ -135,14 +151,7 @@ Configuration parseArguments(int argc, char **argv) {
       throw std::invalid_argument("unknown option: " + option);
     }
   }
-  if (configuration.id == 0 || configuration.listen.port == 0 ||
-      configuration.dataPath.empty())
-    throw std::invalid_argument("--id, --listen and --data are required");
-  if (configuration.peerListen &&
-      configuration.peerListen->host == configuration.listen.host &&
-      configuration.peerListen->port == configuration.listen.port)
-    throw std::invalid_argument(
-        "--peer-listen and --listen must use different endpoints");
+  validateConfiguration(configuration);
   configuration.peers.erase(configuration.id);
   return configuration;
 }

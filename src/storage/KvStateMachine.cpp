@@ -73,6 +73,12 @@ ApplyResult KvStateMachine::apply(const KvCommand &command) {
     break;
   }
 
+  recordAppliedRequestLocked(command, requestIt);
+  return {true, std::move(result)};
+}
+
+void KvStateMachine::recordAppliedRequestLocked(
+    const KvCommand &command, ClientRecords::iterator requestIt) {
   if (requestIt == clients_.end() && clients_.size() >= kMaxTrackedClients) {
     const auto leastRecent = clientsBySequence_.begin();
     clients_.erase(leastRecent->second);
@@ -86,14 +92,13 @@ ApplyResult KvStateMachine::apply(const KvCommand &command) {
     if (previous) {
       previous.key() = sequence;
       clientsBySequence_.insert(clientsBySequence_.end(), std::move(previous));
-      return {true, std::move(result)};
+      return;
     }
   } else {
     clients_.emplace(command.clientId, record);
   }
   clientsBySequence_.emplace_hint(clientsBySequence_.end(), sequence,
                                   command.clientId);
-  return {true, std::move(result)};
 }
 
 std::optional<std::string> KvStateMachine::get(const std::string &key) {

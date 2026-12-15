@@ -72,7 +72,10 @@ private:
   std::optional<std::string> call(NodeId target, std::uint8_t type,
                                   const std::string &payload,
                                   std::uint8_t expectedResponse);
+  struct PendingConnection;
   void receiveLoop(Traffic traffic);
+  int acceptConnection(std::size_t pendingCount);
+  void finishConnection(Connection &connection, bool complete);
   void workerLoop();
   void clientWorkerLoop();
   bool handleConnection(const Connection &connection);

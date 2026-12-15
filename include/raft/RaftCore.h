@@ -93,6 +93,8 @@ private:
   friend class RaftNode;
 
   using StateLock = std::unique_lock<std::mutex>;
+  void validateCommand(const storage::KvCommand &command) const;
+  LogIndex conflictHintLocked(LogIndex index, Term conflictTerm) const;
   // Prepare only after obtaining mutation access. Neither callback may
   // reenter the Core.
   std::optional<LogPosition> appendPreparedBatch(

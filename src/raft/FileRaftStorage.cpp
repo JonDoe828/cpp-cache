@@ -121,26 +121,6 @@ storage::KvCommand readCommand(StateReader &input) {
           readNumber<std::uint64_t>(input)};
 }
 
-// Rejects state that load() would refuse, so save() never writes a file the
-// node cannot read back.
-void validateForSave(const PersistedRaftState &state) {
-  if (!hasValidRaftProgress(state))
-    throw std::runtime_error("invalid indices in raft state");
-  if (state.snapshot.size() > kMaxSnapshotBytes)
-    throw std::runtime_error("raft snapshot exceeds size limit");
-  if (state.log.size() > kMaxLogEntries)
-    throw std::runtime_error("raft log exceeds entry limit");
-  for (const auto &entry : state.log) {
-    const auto &command = entry.command;
-    if (!storage::isValidKvOperation(command.operation))
-      throw std::runtime_error("invalid operation in raft state");
-    if (command.key.size() > kMaxStringSize ||
-        command.value.size() > kMaxStringSize ||
-        command.clientId.size() > kMaxStringSize)
-      throw std::runtime_error("raft command exceeds size limit");
-  }
-}
-
 int syncError(int fd) {
   int result;
   do {
@@ -203,6 +183,30 @@ PersistedRaftState FileRaftStorage::load() const {
   if (!hasValidRaftProgress(state))
     throw std::runtime_error("invalid indices in raft state");
   return state;
+}
+
+bool FileRaftStorage::supportsCommandSize(
+    const storage::KvCommand &command) const noexcept {
+  return command.key.size() <= kMaxStringSize &&
+         command.value.size() <= kMaxStringSize &&
+         command.clientId.size() <= kMaxStringSize;
+}
+
+// Rejects state that load() would refuse, so save() never writes a file the
+// node cannot read back.
+void FileRaftStorage::validateForSave(const PersistedRaftState &state) const {
+  if (!hasValidRaftProgress(state))
+    throw std::runtime_error("invalid indices in raft state");
+  if (state.snapshot.size() > kMaxSnapshotBytes)
+    throw std::runtime_error("raft snapshot exceeds size limit");
+  if (state.log.size() > kMaxLogEntries)
+    throw std::runtime_error("raft log exceeds entry limit");
+  for (const auto &entry : state.log) {
+    if (!storage::isValidKvOperation(entry.command.operation))
+      throw std::runtime_error("invalid operation in raft state");
+    if (!supportsCommandSize(entry.command))
+      throw std::runtime_error("raft command exceeds size limit");
+  }
 }
 
 void FileRaftStorage::save(const PersistedRaftState &state) {

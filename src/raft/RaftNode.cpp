@@ -204,8 +204,8 @@ RaftNode::handleInstallSnapshot(const InstallSnapshotRequest &request) {
 
 SubmitResult RaftNode::submit(const storage::KvCommand &command,
                               std::chrono::milliseconds timeout) {
-  if (!storage::isValidKvOperation(command.operation))
-    throw std::invalid_argument("invalid KV operation");
+  // A rejected command must never fail persistence for the rest of its group.
+  core_.validateCommand(command);
   if (command.operation == storage::KvOperation::NoOp)
     throw std::invalid_argument("clients cannot submit Raft no-op commands");
   if (command.clientId.empty() || command.requestId == 0)
@@ -213,10 +213,9 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
   if (!running_.load())
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
-  const bool grouped = core_.usesAsyncStorage();
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   std::optional<LogPosition> position;
-  if (grouped) {
+  if (core_.usesAsyncStorage()) {
     const auto term = core_.leaderTerm();
     if (!term)
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
@@ -237,8 +236,13 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
   }
   if (!position)
     return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
-  const SubmissionKey key{position->index, position->term};
+  return waitForResult(*position, deadline);
+}
 
+SubmitResult
+RaftNode::waitForResult(LogPosition position,
+                        std::chrono::steady_clock::time_point deadline) {
+  const SubmissionKey key{position.index, position.term};
   struct PendingResultCleanup {
     RaftNode &node;
     SubmissionKey key;
@@ -249,20 +253,20 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
     }
   } cleanup{*this, key};
 
-  if (!grouped) {
+  if (!core_.usesAsyncStorage()) {
     requestReplication();
     if (core_.hasMajority(1))
       applyCommitted();
   }
 
   while (true) {
-    const bool sameLeader = core_.leaderTerm() == position->term;
+    const bool sameLeader = core_.leaderTerm() == position.term;
     std::unique_lock<std::mutex> resultLock(resultMutex_);
     auto &result = pendingResults_.at(key);
     if (result)
       return {ClientStatus::Committed, id_, std::move(result)};
     // The slot was applied, or covered by a snapshot, without this entry.
-    if (appliedIndex_ >= position->index || !sameLeader) {
+    if (appliedIndex_ >= position.index || !sameLeader) {
       resultLock.unlock();
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
     }
@@ -277,7 +281,7 @@ SubmitResult RaftNode::submit(const storage::KvCommand &command,
         retryAt < deadline) {
       resultLock.unlock();
       // The coordinator kicks replication once a new batch is durable.
-      if (core_.lastLogIndex() >= position->index)
+      if (core_.lastLogIndex() >= position.index)
         requestReplication();
     }
   }
@@ -309,35 +313,37 @@ std::optional<LogPosition> RaftNode::enqueueAppend(
   return request->position;
 }
 
+bool RaftNode::takeWriteGroup(WriteGroup &batch) {
+  batch.clear();
+  std::unique_lock<std::mutex> lock(appendMutex_);
+  appendQueued_.wait(
+      lock, [this] { return !running_.load() || !appendQueue_.empty(); });
+  if (!running_.load())
+    return false;
+  if (appendQueue_.size() == 1 && queuedAppendBytes_ < kMaxQueuedAppendBytes) {
+    const auto until =
+        std::min(appendQueue_.front()->deadline,
+                 std::chrono::steady_clock::now() + kGroupCommitWindow);
+    appendQueued_.wait_until(lock, until, [this] {
+      return !running_.load() || appendQueue_.size() > 1;
+    });
+  }
+  if (!running_.load())
+    return false;
+  batch.swap(appendQueue_);
+  queuedAppendBytes_ = 0;
+  return true;
+}
+
 void RaftNode::runWriteGroups() {
-  std::vector<std::shared_ptr<PendingAppend>> batch;
+  WriteGroup batch;
   try {
     std::vector<storage::KvCommand> commands;
     commands.reserve(kMaxGroupCommitEntries);
     while (true) {
-      batch.clear();
       commands.clear();
-      {
-        std::unique_lock<std::mutex> lock(appendMutex_);
-        appendQueued_.wait(lock, [this] {
-          return !running_.load() || !appendQueue_.empty();
-        });
-        if (!running_.load())
-          return;
-        if (appendQueue_.size() == 1 &&
-            queuedAppendBytes_ < kMaxQueuedAppendBytes) {
-          const auto until =
-              std::min(appendQueue_.front()->deadline,
-                       std::chrono::steady_clock::now() + kGroupCommitWindow);
-          appendQueued_.wait_until(lock, until, [this] {
-            return !running_.load() || appendQueue_.size() > 1;
-          });
-        }
-        if (!running_.load())
-          return;
-        batch.swap(appendQueue_);
-        queuedAppendBytes_ = 0;
-      }
+      if (!takeWriteGroup(batch))
+        return;
 
       const Term term = core_.currentTerm();
       const auto first = core_.appendPreparedBatch(
@@ -374,9 +380,8 @@ void RaftNode::runWriteGroups() {
   }
 }
 
-void RaftNode::publishAppends(
-    const std::vector<std::shared_ptr<PendingAppend>> &batch,
-    std::optional<LogPosition> first) {
+void RaftNode::publishAppends(const WriteGroup &batch,
+                              std::optional<LogPosition> first) {
   {
     std::scoped_lock lock(appendMutex_, resultMutex_);
     if (first && running_.load()) {
@@ -409,6 +414,18 @@ void RaftNode::publishAppends(
   appendCompleted_.notify_all();
 }
 
+std::optional<LogIndex>
+RaftNode::confirmedReadIndexLocked(Term term, std::uint64_t generation) const {
+  std::size_t confirmations = 1;
+  for (const auto &peer : peerWorkers_) {
+    if (peer.confirmedTerm == term && peer.confirmedGeneration >= generation)
+      ++confirmations;
+  }
+  if (!core_.hasMajority(confirmations))
+    return std::nullopt;
+  return core_.committedReadIndex(term);
+}
+
 ReadResult RaftNode::read(const std::string &key,
                           std::chrono::milliseconds timeout) {
   const auto activeTerm = running_.load() ? core_.leaderTerm() : std::nullopt;
@@ -426,24 +443,11 @@ ReadResult RaftNode::read(const std::string &key,
     if (core_.leaderTerm() != term)
       return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
 
-    if (!readIndex) {
-      std::size_t confirmations = 1;
-      for (const auto &peer : peerWorkers_) {
-        if (peer.confirmedTerm == term && peer.confirmedGeneration >= generation)
-          ++confirmations;
-      }
-      if (core_.hasMajority(confirmations))
-        readIndex = core_.committedReadIndex(term);
-    }
+    if (!readIndex)
+      readIndex = confirmedReadIndexLocked(term, generation);
     if (readIndex && (!asyncStorage || appliedIndex_.load() >= *readIndex)) {
       lock.unlock();
-      if (!asyncStorage)
-        applyCommitted();
-      auto value = stateMachine_->get(key);
-      // A background apply or save may have failed after the read was confirmed.
-      if (asyncStorage && (!running_.load() || !core_.committedReadIndex(term)))
-        return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
-      return {ClientStatus::Committed, id_, std::move(value)};
+      return readConfirmed(key, term);
     }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline || !running_.load())
@@ -456,6 +460,17 @@ ReadResult RaftNode::read(const std::string &key,
       replicationChanged_.notify_all();
     }
   }
+}
+
+ReadResult RaftNode::readConfirmed(const std::string &key, Term term) {
+  const bool asyncStorage = core_.usesAsyncStorage();
+  if (!asyncStorage)
+    applyCommitted();
+  auto value = stateMachine_->get(key);
+  // A background apply or save may have failed after the read was confirmed.
+  if (asyncStorage && (!running_.load() || !core_.committedReadIndex(term)))
+    return {ClientStatus::NotLeader, core_.leaderId(), std::nullopt};
+  return {ClientStatus::Committed, id_, std::move(value)};
 }
 
 std::optional<std::string> RaftNode::localRead(const std::string &key) {
@@ -615,24 +630,38 @@ void RaftNode::runReplication(PeerWorker &peer) {
   }
 }
 
+bool RaftNode::installSnapshotIfNeeded(IRaftTransport &transport, NodeId peer,
+                                       Term term) {
+  const auto request = core_.makeInstallSnapshot(peer);
+  if (!request)
+    return true;
+  if (request->term != term)
+    return false;
+  const auto response = transport.installSnapshot(peer, *request);
+  if (!response)
+    return false;
+  core_.recordInstallSnapshotResponse(peer, *request, *response);
+  return response->success;
+}
+
+bool RaftNode::recordReadConfirmation(PeerWorker &peer, Term term,
+                                      std::uint64_t generation) {
+  std::lock_guard<std::mutex> lock(replicationMutex_);
+  if (peer.confirmedTerm == term && peer.confirmedGeneration >= generation)
+    return false;
+  peer.confirmedTerm = term;
+  peer.confirmedGeneration = generation;
+  return true;
+}
+
 // Each peer keeps one replication RPC in flight, including snapshot transfers.
 void RaftNode::replicatePeer(PeerWorker &peer) {
   auto activeTransport = transport();
   const Term term = core_.currentTerm();
   for (int attempt = 0;
        attempt < kMaxReplicationAttemptsPerPeer && running_.load(); ++attempt) {
-    const auto snapshotRequest = core_.makeInstallSnapshot(peer.id);
-    if (snapshotRequest) {
-      if (snapshotRequest->term != term)
-        return;
-      const auto response =
-          activeTransport->installSnapshot(peer.id, *snapshotRequest);
-      if (!response)
-        return;
-      core_.recordInstallSnapshotResponse(peer.id, *snapshotRequest, *response);
-      if (!response->success)
-        return;
-    }
+    if (!installSnapshotIfNeeded(*activeTransport, peer.id, term))
+      return;
 
     const auto request = core_.makeAppendEntries(peer.id);
     if (!request || request->term != term || !running_.load())
@@ -650,24 +679,18 @@ void RaftNode::replicatePeer(PeerWorker &peer) {
     const bool commitAdvanced =
         core_.recordAppendEntriesResponse(peer.id, *request, *response,
                                           asyncStorage);
-    if (response->term == term && response->acknowledges(*request)) {
-      bool notifyReaders = commitAdvanced && !asyncStorage;
-      {
-        std::lock_guard<std::mutex> lock(replicationMutex_);
-        if (peer.confirmedTerm != term ||
-            peer.confirmedGeneration < generation) {
-          peer.confirmedTerm = term;
-          peer.confirmedGeneration = generation;
-          notifyReaders = true;
-        }
-      }
-      if (notifyReaders)
-        replicationChanged_.notify_all();
-      if (commitAdvanced && !asyncStorage)
-        applyCommitted();
-      if (response->matchIndex >= core_.lastLogIndex())
-        return;
-    }
+    if (response->term != term || !response->acknowledges(*request))
+      continue;
+
+    const bool confirmationAdvanced =
+        recordReadConfirmation(peer, term, generation);
+    const bool applyNow = commitAdvanced && !asyncStorage;
+    if (confirmationAdvanced || applyNow)
+      replicationChanged_.notify_all();
+    if (applyNow)
+      applyCommitted();
+    if (response->matchIndex >= core_.lastLogIndex())
+      return;
   }
 }
 

@@ -15,10 +15,14 @@ class FileRaftStorage final : public IRaftStorage {
 public:
   explicit FileRaftStorage(std::filesystem::path path);
 
+  bool supportsCommandSize(
+      const storage::KvCommand &command) const noexcept override;
   PersistedRaftState load() const override;
   void save(const PersistedRaftState &state) override;
 
 private:
+  void validateForSave(const PersistedRaftState &state) const;
+
   std::filesystem::path path_;
   mutable std::mutex mutex_;
   std::vector<std::filesystem::path> pendingDirectorySyncs_;

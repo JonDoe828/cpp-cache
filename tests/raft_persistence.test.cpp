@@ -685,6 +685,36 @@ TEST_CASE("Raft rejects invalid and already expired native writes before append"
   CHECK(accepted.result->applied);
 }
 
+TEST_CASE("File-backed Raft rejects oversized fields before queuing a write",
+          "[raft][cluster][persistence][regression]") {
+  const raft_test::TemporaryRaftStateFile file("cpp-cache-raft-admission-");
+  auto storage = std::make_shared<cppcache::raft::FileRaftStorage>(file.path);
+  {
+    const RaftNodeOptions options{20ms, 10ms, 2ms, 0};
+    RaftNode leader(1, {}, storage, makeInMemoryStateMachine(), options);
+    leader.setTransport(std::make_shared<InProcessTransport>());
+    leader.start();
+    REQUIRE(waitUntil([&] { return leader.commitIndex() == 1; }));
+
+    auto command = put(std::string(64u * 1024 * 1024 + 1, 'x'), 1);
+    REQUIRE_THROWS_AS(leader.submit(command, 2s), std::invalid_argument);
+    command.value.swap(command.key);
+    REQUIRE_THROWS_AS(leader.submit(command, 2s), std::invalid_argument);
+    command.key.swap(command.clientId);
+    REQUIRE_THROWS_AS(leader.submit(command, 2s), std::invalid_argument);
+    CHECK(storage->load().log.size() == 1);
+    CHECK_FALSE(leader.workerFailure());
+
+    const auto accepted = leader.submit(put("after", 1), 2s);
+    REQUIRE(accepted.status == ClientStatus::Committed);
+    REQUIRE(accepted.result);
+    CHECK(accepted.result->applied);
+  }
+  RaftNode restarted(1, {}, storage, makeInMemoryStateMachine());
+  CHECK(restarted.commitIndex() == 2);
+  CHECK(restarted.localRead("key") == "after");
+}
+
 TEST_CASE("Raft follower acknowledges durable replication before applying",
           "[raft][cluster][persistence][regression]") {
   auto storage = std::make_shared<GroupCommitStorage>();
