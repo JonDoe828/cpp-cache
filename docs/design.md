@@ -28,10 +28,12 @@ caching. Every node still replicates the complete KV data set.
 
 The default `--cache-policy auto` starts each shard with LRU-K. Each shard
 collects 4,096 operations per sample, counting reads that find a value, writes,
-and deletes. It replays LRU, LFU, ARC, LRU-K, LFU-K, and ARC-K on the read that
-fills the sample or the next read that finds a value. A shard switches only
-when another policy earns more read hits. Ties keep the active policy. The
-node logs the effective shard count and each shard's active policy.
+and deletes. The read that fills the sample or the next successful read
+triggers evaluation. Each of the six policies replays the sample through its
+last read. Later writes and deletes cannot affect the hit count. A sample
+without reads skips replay entirely. A shard switches only when another
+policy earns more read hits. Ties keep the active policy. The node logs the
+effective shard count and each shard's active policy.
 
 Use `--cache-policy lru`, `lfu`, `arc`, `lru-k`, `lfu-k`, or `arc-k` to pin
 one policy across the node's shards. LFU uses the library's default aging

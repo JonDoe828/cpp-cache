@@ -380,6 +380,30 @@ TEST_CASE("Raft rejects a conflicting committed log entry",
   CHECK(persisted.log.front().command.value == "old");
 }
 
+TEST_CASE("Raft rejects invalid terms before replacing a log suffix",
+          "[raft][replication][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  const LogEntry prefix{2, command("prefix")};
+  REQUIRE(follower
+              .handleAppendEntries(
+                  {2, 1, 0, 0, {prefix, {2, command("old", 2)}}, 1})
+              .success);
+
+  AppendEntriesRequest request{3, 3, 0, 0, {prefix, {3, command("new", 2)}}, 2};
+  SECTION("term below the matching prefix") { request.entries.back().term = 1; }
+  SECTION("term above the leader's term") { request.entries.back().term = 4; }
+  SECTION("terms decrease within the replacement") {
+    request.entries.push_back({2, command("last", 3)});
+  }
+  REQUIRE_FALSE(follower.handleAppendEntries(request).success);
+  const auto saved = storage->load();
+  CHECK(saved.currentTerm == 3);
+  CHECK(saved.commitIndex == 1);
+  REQUIRE(saved.log.size() == 2);
+  CHECK(saved.log.back().command.value == "old");
+}
+
 TEST_CASE("Raft rejects an append batch whose next index would overflow",
           "[raft][replication][boundary]") {
   constexpr auto maxIndex = std::numeric_limits<LogIndex>::max();
@@ -414,6 +438,7 @@ TEST_CASE("Raft rejects impossible restored log progress",
           "[raft][persistence][boundary]") {
   auto storage = std::make_shared<MemoryRaftStorage>();
   PersistedRaftState saved;
+  saved.currentTerm = 2;
   SECTION("the snapshot uses the reserved next index") {
     saved.snapshotIndex = std::numeric_limits<LogIndex>::max();
     saved.commitIndex = saved.snapshotIndex;
@@ -425,6 +450,21 @@ TEST_CASE("Raft rejects impossible restored log progress",
   }
   SECTION("commit precedes the snapshot") { saved.snapshotIndex = 1; }
   SECTION("commit follows the last entry") { saved.commitIndex = 1; }
+  SECTION("log terms decrease") {
+    saved.log = {{2, command("first")}, {1, command("last", 2)}};
+  }
+  SECTION("the log exceeds the current term") {
+    saved.log = {{3, command("future")}};
+  }
+  SECTION("the snapshot exceeds the current term") {
+    saved.snapshotIndex = saved.commitIndex = 1;
+    saved.snapshotTerm = 3;
+  }
+  SECTION("the log starts below the snapshot term") {
+    saved.snapshotIndex = saved.commitIndex = 1;
+    saved.snapshotTerm = 2;
+    saved.log = {{1, command("older")}};
+  }
   storage->save(saved);
   REQUIRE_THROWS_AS(RaftCore(1, {}, storage), std::invalid_argument);
 }
@@ -590,6 +630,23 @@ TEST_CASE("Raft rejects snapshots that conflict with committed progress",
   REQUIRE(after.log.size() == before.log.size());
   if (!after.log.empty())
     CHECK(after.log.front().command.value == "old");
+}
+
+TEST_CASE("Raft bounds a newer snapshot by the committed and leader terms",
+          "[raft][snapshot][regression]") {
+  auto storage = std::make_shared<MemoryRaftStorage>();
+  RaftCore follower(2, {1, 3}, storage);
+  const AppendEntriesRequest entries{
+      3, 1, 0, 0, {{2, command("committed")}, {3, command("local", 2)}}, 1};
+  REQUIRE(follower.handleAppendEntries(entries).success);
+  CHECK_FALSE(
+      follower.handleInstallSnapshot({4, 3, 3, 1, "older term"}).success);
+  CHECK_FALSE(
+      follower.handleInstallSnapshot({4, 3, 3, 5, "future term"}).success);
+  CHECK(storage->load().currentTerm == 4);
+  CHECK(follower.commitIndex() == 1);
+  CHECK(follower.lastLogIndex() == 2);
+  CHECK(follower.handleInstallSnapshot({4, 3, 3, 2, "valid"}).success);
 }
 
 TEST_CASE("file Raft storage round-trips durable state",

@@ -289,6 +289,35 @@ TEST_CASE("Raft transports reject aliased peer identities", "[raft][boundary]") 
   CHECK_NOTHROW(transport.registerNode(2, &node));
 }
 
+TEST_CASE("TCP preserves binary values and the commit index in a log batch",
+          "[raft][tcp]") {
+  const std::string value(4'096, '\0');
+  const cppcache::raft::AppendEntriesRequest request{
+      3, 1, 5, 2, {{2, raft_test::put(value, 1)}, {3, raft_test::put("b", 2)}},
+      6};
+
+  const auto decoded = tcp::decodeAppendEntries(tcp::encode(request));
+  REQUIRE(decoded.entries.size() == 2);
+  CHECK(decoded.entries[0].command.value == value);
+  CHECK(decoded.entries[1].command.value == "b");
+  CHECK(decoded.entries[1].command.requestId == 2);
+  CHECK(decoded.leaderCommit == request.leaderCommit);
+}
+
+TEST_CASE("TCP keeps a duplicate write result separate from the read value",
+          "[raft][tcp]") {
+  const std::string value(4'096, '\0');
+  const tcp::ClientWireResponse response{
+      ClientStatus::Committed, 1, cppcache::storage::ApplyResult{false, value},
+      std::nullopt};
+
+  const auto decoded = tcp::decodeClientResponse(tcp::encode(response));
+  REQUIRE(decoded.applyResult);
+  CHECK_FALSE(decoded.applyResult->applied);
+  CHECK(decoded.applyResult->value == value);
+  CHECK_FALSE(decoded.value);
+}
+
 TEST_CASE("TCP peer RPCs treat unreadable replies as unavailable", "[raft][tcp]") {
   const LoopbackSocket listener;
   REQUIRE(::listen(listener.get(), SOMAXCONN) == 0);

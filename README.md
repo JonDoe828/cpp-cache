@@ -12,9 +12,9 @@ demonstrations. See [known limits](#design-trade-offs-and-known-limits).
 
 - Cache policies LRU, LFU with frequency aging, and ARC, plus the K variants
   LRU-K, LFU-K, and ARC-K.
-- A sharded cache wrapper. The node's cache is sharded and, by default, picks
-  a policy per shard by replaying each 4,096-operation sample against all six
-  policies.
+- A sharded cache wrapper. By default, each shard uses 4,096-operation
+  samples to compare read hits across all six policies. Samples without
+  reads skip the comparison.
 - A Raft-replicated KV service with leader election, log replication,
   snapshots, file-backed storage with group commit, ReadIndex-style reads, and
   client request deduplication.

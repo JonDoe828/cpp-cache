@@ -235,6 +235,12 @@ void CachedKvStore::Shard::recordAccess(AccessKind kind, std::size_t keyHash) {
 }
 
 void CachedKvStore::Shard::selectPolicy() {
+  // Writes and erases after the last read cannot affect any trial's hit count.
+  while (!accessSample.empty() && accessSample.back().kind != AccessKind::Read)
+    accessSample.pop_back();
+  if (accessSample.empty())
+    return;
+
   Policy bestPolicy = activePolicy;
   std::size_t bestHits = replayHits(activePolicy);
   for (const auto &option : kPolicyOptions) {

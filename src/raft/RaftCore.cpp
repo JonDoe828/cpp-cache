@@ -32,6 +32,15 @@ RaftCore::RaftCore(NodeId id, std::vector<NodeId> peers,
   PersistedRaftState state = storage_->load();
   if (!hasValidRaftProgress(state))
     throw std::invalid_argument("invalid persisted Raft progress");
+  Term previousTerm = state.snapshotTerm;
+  for (const auto &entry : state.log) {
+    if (entry.term < previousTerm)
+      throw std::invalid_argument("persisted Raft log terms decrease");
+    previousTerm = entry.term;
+  }
+  if (previousTerm > state.currentTerm)
+    throw std::invalid_argument("persisted Raft log exceeds current term");
+
   currentTerm_ = state.currentTerm;
   votedFor_ = state.votedFor;
   log_ = std::move(state.log);
@@ -362,10 +371,13 @@ RaftCore::handleAppendEntries(const AppendEntriesRequest &request) {
       return rejectWithHint(conflictIndex);
     // A peer may use a different storage backend. Honor its term, but check
     // the whole replacement suffix before discarding any local entries.
+    Term previousTerm = termAt(conflictIndex - 1);
     for (auto entry = incoming; entry != request.entries.end(); ++entry) {
-      if (!storage::isValidKvOperation(entry->command.operation) ||
+      if (entry->term < previousTerm || entry->term > request.term ||
+          !storage::isValidKvOperation(entry->command.operation) ||
           !storage_->supportsCommandSize(entry->command))
         return rejectWithHint(conflictIndex);
+      previousTerm = entry->term;
     }
     log_.erase(local, log_.end());
     log_.insert(log_.end(), incoming, request.entries.end());
@@ -478,12 +490,9 @@ void RaftCore::advanceCommitIndexLocked() {
     candidate = std::min(candidate, *majorityMatch);
   }
 
-  for (LogIndex index = candidate; index > commitIndex_; --index) {
-    if (termAt(index) == currentTerm_) {
-      commitIndex_ = index;
-      break;
-    }
-  }
+  // If the majority match is from an older term, so is every earlier entry.
+  if (candidate > commitIndex_ && termAt(candidate) == currentTerm_)
+    commitIndex_ = candidate;
 }
 
 bool RaftCore::waitForCommitted(std::chrono::milliseconds timeout) {
@@ -553,9 +562,14 @@ RaftCore::handleInstallSnapshot(const InstallSnapshotRequest &request) {
 
   bool persistentStateChanged = request.term > currentTerm_;
   stepDownLocked(request.term, request.leaderId);
-  if (request.lastIncludedIndex >= snapshotIndex_ &&
+  // A newer snapshot may replace the uncommitted suffix with an older term.
+  const bool conflictsWithCommit =
+      request.lastIncludedIndex >= snapshotIndex_ &&
       request.lastIncludedIndex <= commitIndex_ &&
-      termAt(request.lastIncludedIndex) != request.lastIncludedTerm) {
+      termAt(request.lastIncludedIndex) != request.lastIncludedTerm;
+  if (request.lastIncludedTerm > request.term || conflictsWithCommit ||
+      (request.lastIncludedIndex > commitIndex_ &&
+       request.lastIncludedTerm < termAt(commitIndex_))) {
     if (persistentStateChanged)
       persistLocked(lock);
     return {currentTerm_, false};

@@ -185,6 +185,31 @@ TEST_CASE("cached KV switches to the better policy in successive samples",
   REQUIRE(store.snapshot() == expected);
 }
 
+TEST_CASE("cached KV scores only reads in a sample ending with writes",
+          "[storage][cache-policy]") {
+  CachedKvStore store(std::make_unique<InMemoryKvStore>(), 2,
+                      CachePolicy::Auto);
+  constexpr std::size_t sampleSize = 4'096;
+  constexpr std::array pattern{"a", "a", "b", "b", "b", "c", "c"};
+  for (std::size_t i = 0; i < sampleSize; ++i)
+    store.put(pattern[i % pattern.size()], "value");
+  REQUIRE(store.get("a") == "value");
+  REQUIRE(store.activePolicy() == CachePolicy::LruK);
+
+  // The read pattern favors LFU. The trailing writes cannot change its score.
+  constexpr std::size_t reads = 1'024;
+  for (std::size_t i = 0; i < reads; ++i)
+    REQUIRE(store.get(pattern[i % pattern.size()]) == "value");
+  for (std::size_t i = reads; i < sampleSize; i += 2) {
+    store.put("scratch", "unused");
+    REQUIRE(store.erase("scratch"));
+  }
+  REQUIRE_FALSE(store.get("scratch"));
+  REQUIRE(store.activePolicy() == CachePolicy::LruK);
+  REQUIRE(store.get("a") == "value");
+  REQUIRE(store.activePolicy() == CachePolicy::Lfu);
+}
+
 TEST_CASE("cached KV keeps its active policy when all policies tie",
           "[storage][cache-policy]") {
   CachedKvStore store(std::make_unique<InMemoryKvStore>(), 1,

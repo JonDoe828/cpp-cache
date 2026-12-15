@@ -29,9 +29,12 @@ public:
     u32(static_cast<std::uint32_t>(value >> 32));
     u32(static_cast<std::uint32_t>(value));
   }
-  void string(std::string_view value) {
+  void string(std::string_view value, std::size_t trailingBytes = 0) {
     if (value.size() > kMaxFrameSize)
       throw std::invalid_argument("wire string exceeds frame limit");
+    if (trailingBytes != 0)
+      bytes_.reserve(bytes_.size() + sizeof(std::uint32_t) + value.size() +
+                     trailingBytes);
     u32(static_cast<std::uint32_t>(value.size()));
     bytes_.append(value);
   }
@@ -144,6 +147,13 @@ RequestVoteResponse decodeRequestVoteResponse(std::string_view bytes) {
 
 std::string encode(const AppendEntriesRequest &request) {
   Writer writer;
+  constexpr std::size_t fixedBytes =
+      4 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t);
+  std::size_t payloadSize = fixedBytes;
+  for (const auto &entry : request.entries)
+    payloadSize += kMinimumEntryBytes + entry.command.stringBytes();
+  if (payloadSize < kMaxFrameSize)
+    writer.reserve(payloadSize);
   writer.u64(request.term);
   writer.u32(request.leaderId);
   writer.u64(request.previousLogIndex);
@@ -262,8 +272,10 @@ std::string encode(const ClientWireResponse &response) {
   if (response.applyResult) {
     writer.boolean(response.applyResult->applied);
     writer.boolean(response.applyResult->value.has_value());
-    if (response.applyResult->value)
-      writer.string(*response.applyResult->value);
+    if (response.applyResult->value) {
+      // The read-value presence flag follows even when no read value is set.
+      writer.string(*response.applyResult->value, sizeof(std::uint8_t));
+    }
   }
   writer.boolean(response.value.has_value());
   if (response.value)
